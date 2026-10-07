@@ -69,6 +69,7 @@ Access only via LAN / WireGuard (vpn.sys-lab.xyz). No public exposure — the pr
 - **Deploy / update:** `./scripts/deploy.sh`
 - **Backup:** `./scripts/backup.sh` (restic → `/backup` CIFS on flint2). Initialize once with `./scripts/restic-init.sh`.
 - **Watchdog:** `scripts/watchdog-check.sh` runs from cron every minute, alerts to `flint2_watchdog_bot` on Telegram if a container is down or an HTTP probe fails.
+- **Russian-audio guard:** `scripts/rus-audio-guard.py` runs daily at 11:00 UTC (15:00 Tbilisi). Finds movies whose file has no Russian audio (Radarr CF score < 100 **and** no `rus` track per ffprobe), asks Radarr to `MoviesSearch` them (newest first, max 5/day; older than 60 days only on Mondays) and reports to Telegram. Radarr makes the grab decision itself — the script never picks a release. Skip list: `/opt/appdata/rus-audio-guard/ignore.txt` (tmdbId per line; for AVI / single-track Russian originals that carry no language tags). Test: `--dry-run -v`; end-to-end: `--force <radarrMovieId>` with a movie already at cutoff.
 
 ## Resource limits
 
@@ -98,6 +99,7 @@ Docker log rotation is host-wide (`/etc/docker/daemon.json` — `max-size: 10m`,
 - `scripts/deploy.sh` — `git pull && docker compose pull && docker compose up -d`.
 - `scripts/backup.sh` / `restic-init.sh` / `restore.sh` — restic against `/backup`.
 - `scripts/watchdog-check.sh` — health probe with Telegram alerts.
+- `scripts/rus-audio-guard.py` — daily re-search of movies without Russian audio (see Operations).
 - `docs/SETUP.md` — first-time setup steps and per-service wiring.
 - `docs/janitorr-application.yml.example` — Janitorr config template (see "Janitorr" below).
 
