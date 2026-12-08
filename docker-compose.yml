@@ -33,6 +33,7 @@ services:
       - ${APPDATA}/jellyfin:/config
       - ${MEDIA}/movies:/data/movies:ro
       - ${MEDIA}/tv:/data/tv:ro
+      - ${MEDIA}/anime:/data/anime:ro
       - jellyfin_cache:/cache
     networks:
       - media
