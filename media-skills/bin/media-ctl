@@ -1,0 +1,21 @@
+#!/bin/bash
+# media-ctl — запускает /opt/media-srv/scripts/media-ctl.py на ryzen с этого Mac.
+# Нужен, чтобы вызывающему (в т.ч. локальной модели в Strata) не приходилось
+# собирать ssh-команду и экранировать кириллицу/пробелы самому.
+# Сначала идёт напрямую, при сбое связи — через роутер (ssh -J flint2).
+set -u
+REMOTE='python3 -I /opt/media-srv/scripts/media-ctl.py'
+ARGS=""
+for a in "$@"; do ARGS+=" $(printf '%q' "$a")"; done
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8)
+
+"${SSH[@]}" ryzen4700 "$REMOTE$ARGS"
+rc=$?
+if [ "$rc" -eq 255 ]; then   # 255 = не дошёл сам ssh; скрипт возвращает только 0/1/2
+  "${SSH[@]}" -J flint2 ryzen4700 "$REMOTE$ARGS"
+  rc=$?
+  if [ "$rc" -eq 255 ]; then
+    echo "ОШИБКА: нет связи с сервером ryzen ни напрямую, ни через роутер. Ничего не сделано."
+  fi
+fi
+exit "$rc"
