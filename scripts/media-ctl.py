@@ -24,6 +24,16 @@ REF = movie:<id> или series:<id> из вывода list.
                                        с --confirm — добавить раздачу
   media-ctl.py downloads               что сейчас качается
 
+  media-ctl.py news [REF] [--season N]  что нового: вышедшие и не скачанные серии, даты следующих, новые сезоны;
+                                       с REF — ещё и какие русские раздачи на трекерах покрывают недостающие серии
+
+Обновление пака: если grab видит, что новая раздача — прежний пак с добавленными
+сериями (то же имя папки, старые файлы совпадают по размеру), он заменяет раздачу
+на месте: старый торрент убирается без файлов, новый добавляется в ту же папку
+(useDownloadPath=false), докачиваются только новые файлы. Хоть один старый файл
+другого размера — качаем целиком в отдельную папку (иначе qBittorrent перезапишет
+файлы, на которые есть жёсткие ссылки из библиотеки — инцидент 2026-09-09).
+
 Закачка: торрент-файл всегда сначала скачивается и разбирается (хэш, имя, файлы).
 Отказ, если раздача уже в qBittorrent или не хватит места. Если папка с таким
 именем уже есть на диске — качаем в отдельную (повторное добавление в ту же
@@ -1624,19 +1634,17 @@ def search_names(e):
     return out
 
 
-def cmd_search(args):
-    e = find_entry(args.ref)
-    if args.season is not None and e["kind"] != "series":
-        raise Fail("--season имеет смысл только для сериалов")
+def gather_candidates(e, season=None, query=None):
+    """Все раздачи для тайтла: Radarr/Sonarr + Prowlarr, без дублей, русские первыми. -> (names, queries, notes, cands)"""
     names = search_names(e)
-    queries = names[:3] + ([args.query] if args.query else [])
+    queries = names[:3] + ([query] if query else [])
     notes, cands = [], []
 
     def from_arr():
         app, url = arr_app(e["kind"])
         if e["kind"] == "movie":
             q = f"movieId={e['id']}"
-        elif args.season is not None:
+        elif season is not None:
             try:
                 if (http("GET", f"{url}/api/v3/series/{e['id']}", arr_key(app)) or {}).get("seriesType") == "anime":
                     # аниме-сезон Sonarr ищет по серии на каждом трекере (минуты) и рус. паки всё равно не находит
@@ -1644,7 +1652,7 @@ def cmd_search(args):
                     return []
             except Exception:  # noqa: BLE001
                 pass
-            q = f"seriesId={e['id']}&seasonNumber={args.season}"
+            q = f"seriesId={e['id']}&seasonNumber={season}"
         else:
             notes.append("сезон не указан: поиск Sonarr пропущен, ищу через Prowlarr по названию (добавь --season N для точности)")
             return []
@@ -1693,7 +1701,7 @@ def cmd_search(args):
             if r.get("protocol") != "torrent" or k in seen or JUNK.search(title):
                 continue
             tt = set(all_tokens(title))
-            if not (any(all(w in tt for w in ts) for ts in token_sets) or (args.query and query == args.query and all(w in tt for w in qt))):
+            if not (any(all(w in tt for w in ts) for ts in token_sets) or (query and query == query and all(w in tt for w in qt))):
                 continue
             if e["kind"] == "movie" and e["year"]:
                 years = [int(y) for y in re.findall(r"(?<!\d)(19\d\d|20\d\d)(?!\d)", title)]
@@ -1710,11 +1718,27 @@ def cmd_search(args):
         if k not in uniq or c["seeders"] > uniq[k]["seeders"]:
             uniq[k] = c
     cands = list(uniq.values())
-    if args.season is not None:
-        cands = [c for c in cands if not title_seasons(c["title"]) or args.season in title_seasons(c["title"])]
+    if season is not None:
+        cands = [c for c in cands if not title_seasons(c["title"]) or season in title_seasons(c["title"])]
     for c in cands:
         c["ru"] = ru_level(c["title"], c["indexer"])
     cands.sort(key=lambda c: (RU_RANK[c["ru"]], c["seeders"] == 0, -c["seeders"]))
+    return names, queries, notes, cands
+
+
+def save_search(e, season, cands):
+    os.makedirs(os.path.join(STATE_DIR, "search"), exist_ok=True)
+    path = os.path.join(STATE_DIR, "search", e["ref"].replace(":", "-") + ".json")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # в ссылках на закачку есть ключ Prowlarr
+    with os.fdopen(fd, "w") as f:
+        json.dump({"time": time.time(), "ref": e["ref"], "season": season, "cands": cands}, f, ensure_ascii=False)
+
+
+def cmd_search(args):
+    e = find_entry(args.ref)
+    if args.season is not None and e["kind"] != "series":
+        raise Fail("--season имеет смысл только для сериалов")
+    names, queries, notes, cands = gather_candidates(e, args.season, args.query)
     total = len(cands)
     cands = cands[:SEARCH_SHOW]
 
@@ -1734,11 +1758,7 @@ def cmd_search(args):
         c["n"] = n
         t = c["title"] if len(c["title"]) <= 150 else c["title"][:147] + "…"
         print(f"{n:>2}  {c['ru']:<5} {c['seeders']:>5}  {gb(c['size']):>8}  {c['q']:<6}  {c['indexer'][:14]:<14}  {t}")
-    os.makedirs(os.path.join(STATE_DIR, "search"), exist_ok=True)
-    path = os.path.join(STATE_DIR, "search", e["ref"].replace(":", "-") + ".json")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # в ссылках на закачку есть ключ Prowlarr
-    with os.fdopen(fd, "w") as f:
-        json.dump({"time": time.time(), "ref": e["ref"], "season": args.season, "cands": cands}, f, ensure_ascii=False)
+    save_search(e, args.season, cands)
     print()
     if total > len(cands):
         print(f"Показаны лучшие {len(cands)} из {total}.")
@@ -1786,10 +1806,15 @@ def torrent_meta(data):
     dec = lambda x: x.decode("utf-8", "replace")  # noqa: E731
     name = dec(info.get(b"name.utf-8") or info.get(b"name") or b"")
     if b"files" in info:
-        files = [("/".join(dec(p) for p in (f.get(b"path.utf-8") or f.get(b"path") or [])), f.get(b"length", 0)) for f in info[b"files"]]
+        files = [("/".join(dec(p) for p in (f.get(b"path.utf-8") or f.get(b"path") or [])), f.get(b"length", 0))
+                 for f in info[b"files"] if b"p" not in (f.get(b"attr") or b"")]          # без pad-файлов выравнивания
+        files = [(p, n) for p, n in files if not p.startswith((".pad/", "_____padding_file"))]
     else:
         files = [(name, info.get(b"length", 0))]
-    return {"hash": hashlib.sha1(data[s:e_]).hexdigest(), "name": name, "files": files, "size": sum(n for _p, n in files)}
+    v1 = hashlib.sha1(data[s:e_]).hexdigest()
+    # у гибридных (v1+v2) и v2-торрентов qBittorrent использует как идентификатор усечённый SHA-256, а не SHA-1
+    ids = {v1, hashlib.sha256(data[s:e_]).hexdigest()[:40]}
+    return {"hash": v1, "ids": ids, "name": name, "files": files, "size": sum(n for _p, n in files)}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1860,6 +1885,33 @@ def tracker_details(url):
     return out or ["(на странице раздачи нет описания)"]
 
 
+def find_older_version(meta):
+    """Уже скачанная раздача с тем же именем папки — прежний состав того же пака.
+    -> None | {"mode": "update"|"differs"|"same", "old": torrent, ...}"""
+    if not meta["name"] or not meta["files"]:
+        return None
+    new = dict(meta["files"])
+    for t in qb("torrents/info") or []:
+        if t["name"] != meta["name"] or t.get("progress", 0) < 1:
+            continue
+        root = c2h(t.get("content_path") or "")
+        old = {}
+        for p, st in torrent_files(t):
+            old[os.path.relpath(p, root) if os.path.isdir(root) else os.path.basename(p)] = st.st_size
+        if not old:
+            continue
+        gone = sorted(r for r in old if r not in new)
+        differ = sorted(r for r in old if r in new and old[r] != new[r])
+        added = sorted(r for r in new if r not in old)
+        if gone or differ:
+            why = (f"файл «{differ[0]}» в новой раздаче другого размера" if differ else f"файла «{gone[0]}» в новой раздаче больше нет")
+            return {"mode": "differs", "old": t, "why": why}
+        if not added:
+            return {"mode": "same", "old": t}
+        return {"mode": "update", "old": t, "reuse": len(old), "added": added, "added_bytes": sum(new[r] for r in added)}
+    return None
+
+
 def build_grab(args, details=True):
     e = find_entry(args.ref)
     path = os.path.join(STATE_DIR, "search", e["ref"].replace(":", "-") + ".json")
@@ -1887,13 +1939,20 @@ def build_grab(args, details=True):
     else:
         dn = urllib.parse.parse_qs(urllib.parse.urlparse(payload).query).get("dn", [""])[0]
         meta = {"hash": magnet_hash(payload), "name": dn, "files": [], "size": c["size"]}
-    have = qb(f"torrents/info?hashes={meta['hash']}") or []
+        meta["ids"] = {meta["hash"]}
+    have = [t for t in [qb_find(meta["ids"])] if t]
     if have:
         raise Fail(f"эта раздача уже есть в qBittorrent: «{have[0]['name']}», {have[0].get('progress', 0) * 100:.0f}%. "
                    "Если она скачана, но не видна в Jellyfin — смотри команду stuck.")
+    older = find_older_version(meta) if kind == "torrent" else None
+    if older and older["mode"] == "same":
+        raise Fail(f"в этой раздаче те же файлы, что уже скачаны в «{older['old']['name']}» ({older['old']['hash'][:8]}): "
+                   "раздачу на трекере просто перезалили, новых серий в ней нет. Качать нечего.")
+    update = older if older and older["mode"] == "update" else None
+    need = update["added_bytes"] if update else meta["size"]
     free = shutil.disk_usage(MEDIA_HOST).free
-    if free - meta["size"] < MIN_FREE_AFTER:
-        raise Fail(f"не хватит места: раздача {gb(meta['size'])}, свободно {gb(free)}, а после закачки должно остаться "
+    if free - need < MIN_FREE_AFTER:
+        raise Fail(f"не хватит места: нужно {gb(need)}, свободно {gb(free)}, а после закачки должно остаться "
                    f"не меньше {gb(MIN_FREE_AFTER)}. Сначала освободи место (удаление) или выбери раздачу меньше.")
     category, base = ("radarr", "/data/downloads/complete/movies") if e["kind"] == "movie" else ("tv-sonarr", "/data/downloads/complete/tv")
     savepath, note = base, ""
@@ -1901,20 +1960,30 @@ def build_grab(args, details=True):
                          os.path.join(MEDIA_HOST, "downloads/incomplete", meta["name"]),
                          os.path.join(MEDIA_HOST, "downloads/incomplete", category, meta["name"]))
              if meta["name"] and os.path.lexists(p)]
-    if clash or not meta["name"]:
+    if update:
+        # прежний состав того же пака, старые файлы совпадают по размеру: меняем раздачу на месте, докачаются только новые
+        savepath = update["old"]["save_path"].rstrip("/")
+        category = update["old"].get("category") or category
+        clash = []
+    elif clash or not meta["name"] or older:
         # повторное добавление в ту же папку перезаписывает файлы, на которые есть жёсткие ссылки из библиотеки
         savepath = f"{base}/mc-{meta['hash'][:8]}"
-        note = ("на диске уже есть папка с таким именем — качаю в отдельную, старое не трогаю" if clash
-                else "magnet-ссылка: имя папки заранее неизвестно — качаю в отдельную папку")
-    via_arr = (c["source"] == "arr" and c.get("guid") and c.get("indexerId") is not None and not clash
+        if older:
+            clash = clash or [older["old"]["name"]]
+            note = (f"это новый состав уже скачанной раздачи {older['old']['hash'][:8]}, но {older['why']} — обновить на месте нельзя "
+                    "(испортились бы файлы в библиотеке), качаю целиком в отдельную папку; старая раздача остаётся")
+        else:
+            note = ("на диске уже есть папка с таким именем — качаю в отдельную, старое не трогаю" if clash
+                    else "magnet-ссылка: имя папки заранее неизвестно — качаю в отдельную папку")
+    via_arr = (c["source"] == "arr" and c.get("guid") and c.get("indexerId") is not None and not clash and not update
                and not any(REJ_PARSE.search(r) for r in c["rejections"])
                and not os.environ.get("MEDIA_CTL_DIRECT"))   # переменная — только для теста прямого пути
     now, langs = library_now(e, cache.get("season"))
     plan = {"entry": e, "cand": c, "kind": kind, "payload": payload, "meta": meta, "category": category,
             "savepath": savepath, "note": note, "via_arr": bool(via_arr), "now": now, "now_langs": langs,
-            "free": free, "season": cache.get("season"),
+            "free": free, "season": cache.get("season"), "update": update, "need": need,
             "details": tracker_details(c.get("infoUrl")) if details else []}
-    sig = json.dumps([e["ref"], meta["hash"], savepath, category, plan["via_arr"]])
+    sig = json.dumps([e["ref"], meta["hash"], savepath, category, plan["via_arr"], update["old"]["hash"] if update else None])
     plan["token"] = hashlib.sha256(sig.encode()).hexdigest()[:8]
     return plan
 
@@ -1928,7 +1997,17 @@ def print_grab_plan(plan):
     print(f"Раздача №{c['n']}: {c['title']}")
     print(f"Трекер:   {c['indexer']}, сидов {c['seeders']}")
     print(f"Размер:   {gb(meta['size'])}" + (f", файлов {len(meta['files'])}" if meta["files"] else "")
-          + f" (после закачки останется свободно {gb(plan['free'] - meta['size'])})")
+          + f" (после закачки останется свободно {gb(plan['free'] - plan['need'])})")
+    up = plan["update"]
+    if up:
+        print(f"ОБНОВЛЕНИЕ: это новый состав уже скачанной раздачи {up['old']['hash'][:8]} «{up['old']['name']}».")
+        print(f"          Старые файлы ({up['reuse']} шт.) совпадают по размеру и останутся на месте, докачается только новое: "
+              f"{len(up['added'])} файл(ов), {gb(up['added_bytes'])}:")
+        for r in up["added"][:5]:
+            print(f"          + {r}")
+        if len(up["added"]) > 5:
+            print(f"          + … ещё {len(up['added']) - 5}")
+        print("          Старая раздача в qBittorrent будет заменена новой; файлы и серии в библиотеке не трогаются.")
     if meta["name"]:
         print(f"Внутри:   {meta['name']}")
     vids = [p for p, _n in meta["files"] if p.lower().endswith(VIDEO_EXT)]
@@ -1955,7 +2034,9 @@ def print_grab_plan(plan):
     if plan["note"]:
         print(f"Замечание: {plan['note']}")
     print()
-    how = f"через {app} (он сам отследит закачку)" if plan["via_arr"] else f"напрямую в qBittorrent, категория {plan['category']}"
+    how = (f"через {app} (он сам отследит закачку)" if plan["via_arr"] else
+           f"замена раздачи на месте в qBittorrent, категория {plan['category']}" if plan["update"] else
+           f"напрямую в qBittorrent, категория {plan['category']}")
     print(f"Как: {how}. Когда докачается, {app} попробует разложить файлы сам;")
     print("     если тайтл не появится в Jellyfin — команда stuck покажет причину, import разложит вручную.")
 
@@ -1986,13 +2067,39 @@ def cmd_grab(args):
     return execute_grab(plan, token_file)
 
 
-def qb_has(h, wait):
+def qb_find(ids):
+    """Раздача в qBittorrent по любому из её идентификаторов (SHA-1 или усечённый SHA-256)."""
+    ids = {x.lower() for x in ids}
+    for t in qb("torrents/info") or []:
+        if t["hash"].lower() in ids or (t.get("infohash_v1") or "").lower() in ids:
+            return t
+    return None
+
+
+def qb_has(ids, wait):
     deadline = time.time() + wait
     while True:
-        got = qb(f"torrents/info?hashes={h}") or []
+        got = qb_find(ids)
         if got or time.time() > deadline:
-            return got[0] if got else None
+            return got
         time.sleep(4)
+
+
+def restore_old(plan, old_backup):
+    """Новая раздача не добавилась после удаления старой: вернуть старую из сохранённого торрент-файла."""
+    up = plan["update"]
+    if not up or not old_backup:
+        return
+    r = subprocess.run(["docker", "exec", QBIT_CONTAINER, "curl", "-sS", "-f", "-m", "60", "-X", "POST",
+                        "-F", f"torrents=@{old_backup}", "-F", f"category={plan['category']}", "-F", f"savepath={plan['savepath']}",
+                        "-F", "autoTMM=false", "-F", "useDownloadPath=false", "http://127.0.0.1:8080/api/v2/torrents/add"],
+                       capture_output=True, text=True, timeout=90)
+    back = qb_has({up["old"]["hash"]}, 20) if r.returncode == 0 else None
+    if back:
+        print(f"Старая раздача {up['old']['hash'][:8]} возвращена в qBittorrent (она перепроверит файлы). Файлы не пострадали.")
+    else:
+        print(f"ВНИМАНИЕ: старую раздачу {up['old']['hash'][:8]} вернуть не удалось. Файлы на диске и в библиотеке целы, "
+              f"но раздача больше не раздаётся; её торрент-файл сохранён в контейнере qbittorrent: {old_backup}")
 
 
 def execute_grab(plan, token_file):
@@ -2008,13 +2115,38 @@ def execute_grab(plan, token_file):
     if plan["via_arr"]:
         try:
             http("POST", f"{url}/api/v3/release", arr_key(app), {"guid": c["guid"], "indexerId": c["indexerId"]}, timeout=180)
-            t = qb_has(meta["hash"], 40)
+            t = qb_has(meta["ids"], 40)
             how = f"через {app.capitalize()}"
         except Exception as ex:  # noqa: BLE001
             print(f"({app.capitalize()} не смог взять раздачу сам: {ex} — добавляю напрямую)")
+    up = plan["update"]
+    old_backup = None
+    if up:
+        old_h = up["old"]["hash"]
+        old_backup = f"/tmp/mc-old-{old_h}.torrent"
+        try:
+            # копия старого торрент-файла — чтобы вернуть раздачу, если новая не добавится
+            ex = subprocess.run(["docker", "exec", QBIT_CONTAINER, "curl", "-sS", "-f", "-m", "30", "-o", old_backup,
+                                 f"http://127.0.0.1:8080/api/v2/torrents/export?hash={old_h}"], capture_output=True, text=True, timeout=60)
+            if ex.returncode != 0:
+                raise Fail(f"не сохранил старый торрент-файл: {ex.stderr.strip()}")
+            qb("torrents/delete", post=f"hashes={old_h}&deleteFiles=false")
+            for _ in range(10):
+                if not (qb(f"torrents/info?hashes={old_h}") or []):
+                    break
+                time.sleep(2)
+            else:
+                raise Fail("qBittorrent не убрал старую раздачу")
+        except Exception as ex:  # noqa: BLE001
+            log_action(f"FAIL grab {e['ref']} {meta['hash'][:8]} update: {ex}")
+            print(f"ОШИБКА: не удалось подготовить замену раздачи ({ex}). Ничего не изменено.")
+            print(HANDOFF)
+            return 1
     if t is None:
         try:
             common = ["-F", f"category={plan['category']}", "-F", f"savepath={plan['savepath']}", "-F", "autoTMM=false"]
+            if up:
+                common += ["-F", "useDownloadPath=false"]   # иначе qBittorrent унесёт папку со старыми файлами в incomplete
             if plan["kind"] == "torrent":
                 tmp_dir = os.path.join(STATE_DIR, "tmp")
                 os.makedirs(tmp_dir, exist_ok=True)
@@ -2041,20 +2173,31 @@ def execute_grab(plan, token_file):
                                    capture_output=True, text=True, timeout=90)
             if r.returncode != 0:
                 raise Fail(f"qBittorrent отказал: {r.stderr.strip() or r.stdout.strip()}")
-            t = qb_has(meta["hash"], 30)
+            t = qb_has(meta["ids"], 30)
             how = f"напрямую в qBittorrent, категория {plan['category']}"
         except Exception as ex:  # noqa: BLE001
             log_action(f"FAIL grab {e['ref']} {meta['hash'][:8]}: {ex}")
             print(f"ОШИБКА: раздачу добавить не удалось ({ex}). Ничего не качается.")
+            restore_old(plan, old_backup)
             print(HANDOFF)
             return 1
     if t is None:
         log_action(f"FAIL grab {e['ref']} {meta['hash'][:8]}: not in qbit after add")
-        print("ОШИБКА: qBittorrent принял команду, но раздача в списке не появилась. " + HANDOFF)
+        print("ОШИБКА: qBittorrent принял команду, но раздача в списке не появилась.")
+        restore_old(plan, old_backup)
+        print(HANDOFF)
         return 1
+    if old_backup:
+        subprocess.run(["docker", "exec", QBIT_CONTAINER, "rm", "-f", old_backup], capture_output=True, timeout=30)
     log_action(f"DONE grab {e['ref']} {meta['hash'][:8]} {how}")
+    if up:
+        print(f"ГОТОВО: раздача {up['old']['hash'][:8]} заменена новым составом {t['hash'][:8]} на месте.")
+        print(f"   qBittorrent сейчас перепроверит старые файлы ({up['reuse']} шт.) и докачает новые ({gb(up['added_bytes'])}).")
+        print(f"   После закачки новые серии раскладываются так: stuck → import {t['hash'][:8]} …")
+        print("Следить за закачкой: команда downloads.")
+        return 0
     print(f"ГОТОВО: раздача добавлена {how}.")
-    print(f"   {meta['hash'][:8]}  {t['name']}  {gb(meta['size'])}  [{t['state']}]")
+    print(f"   {t['hash'][:8]}  {t['name']}  {gb(meta['size'])}  [{t['state']}]")
     print("Следить за закачкой: команда downloads. Если после 100% тайтл не появится в Jellyfin — команда stuck.")
     return 0
 
@@ -2076,7 +2219,252 @@ def cmd_downloads(_args):
     return 0
 
 
+# ---------- что нового: вышедшие серии, новые сезоны, покрытие на трекерах ----------
+TZ_NAME = "Asia/Tbilisi"
+
+
+def parse_utc(s):
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def local_day(d):
+    try:
+        import zoneinfo
+        d = d.astimezone(zoneinfo.ZoneInfo(TZ_NAME))
+    except Exception:  # noqa: BLE001
+        pass
+    return d.strftime("%d.%m.%Y")
+
+
+def ranges(nums):
+    nums = sorted(set(nums))
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[i]) if i == j else f"{nums[i]}–{nums[j]}")
+        i = j + 1
+    return ", ".join(out)
+
+
+def series_state(s, eps):
+    """Что нового по сериалу. Старые сезоны, которых в библиотеке нет совсем, считаются ненужными."""
+    now = dt.datetime.now(dt.timezone.utc)
+    eps = [x for x in eps if x["seasonNumber"] > 0]
+    for x in eps:
+        x["_air"] = parse_utc(x.get("airDateUtc"))
+    have = sorted({x["seasonNumber"] for x in eps if x["hasFile"]})
+    top = max(have) if have else None
+    missing = {}
+    for x in eps:
+        sn = x["seasonNumber"]
+        if x["hasFile"] or not x["_air"] or x["_air"] > now:
+            continue
+        if sn in have or (top is not None and sn > top) or (top is None and s.get("monitored")):
+            missing.setdefault(sn, []).append(x)
+    backlog = {}   # давно вышедшие сезоны новее скачанных, которые никто не отслеживает: это осознанный пропуск, не новость
+    for sn in list(missing):
+        xs = missing[sn]
+        if sn not in have and not any(x.get("monitored") for x in xs) and (now - max(x["_air"] for x in xs)).days > 365:
+            backlog[sn] = missing.pop(sn)
+    future = sorted((x for x in eps if x["_air"] and x["_air"] > now), key=lambda x: x["_air"])
+    aired_seasons = {x["seasonNumber"] for x in eps if x["_air"] and x["_air"] <= now}
+    announced = []
+    for sn in sorted({x["seasonNumber"] for x in eps} | {z["seasonNumber"] for z in s.get("seasons", []) if z["seasonNumber"] > 0}):
+        if sn > (top or 0) and sn not in aired_seasons:
+            first = next((x for x in future if x["seasonNumber"] == sn), None)
+            announced.append((sn, first["_air"] if first else None))
+    return {"have": have, "missing": missing, "backlog": backlog, "next": future[0] if future else None, "announced": announced,
+            "aired": {sn: [x for x in eps if x["seasonNumber"] == sn and x["_air"] and x["_air"] <= now] for sn in aired_seasons}}
+
+
+def state_lines(st):
+    lines = []
+    for sn, xs in sorted(st["missing"].items()):
+        unmon = "" if any(x.get("monitored") for x in xs) else " (не отслеживается — Sonarr сам не скачает)"
+        last = max(x["_air"] for x in xs)
+        word = "серия" if len(xs) == 1 else "серии"
+        lines.append(f"вышло и не скачано: сезон {sn}, {word} {ranges(x['episodeNumber'] for x in xs)} "
+                     f"(последняя вышла {local_day(last)}){unmon}")
+    nx = st["next"]
+    if nx:
+        lines.append(f"следующая серия: S{nx['seasonNumber']:02d}E{nx['episodeNumber']:02d} — {local_day(nx['_air'])}")
+    for sn, when in st["announced"]:
+        if not (nx and nx["seasonNumber"] == sn):
+            lines.append(f"объявлен сезон {sn}: " + (f"с {local_day(when)}" if when else "даты пока нет"))
+    return lines
+
+
+def title_episodes(title):
+    """Диапазон серий, заявленный в названии раздачи: (с, по) или None."""
+    for rx, kind in ((r"(?i)S\d{1,2}E(\d{1,3})\s*[-–—]\s*E?(\d{1,3})(?!\d)", "ab"),
+                     (r"(?i)(?<!\d)(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:из|of)\s*(?:\d+|X+|\?+)", "ab"),
+                     (r"(?i)(?<![a-z])E(\d{1,3})\s*(?:of|из)\s*\d+", "1a"),
+                     (r"(?i)(?<![\d-])(\d{1,3})\s*(?:из|of)\s*(?:\d+|X+|\?+)", "1a"),
+                     (r"\((\d{1,3})\s*[—–-]\s*(\d{1,3})\)", "ab"),
+                     (r"(?i)S\d{1,2}E(\d{1,3})(?!\d)", "aa")):
+        m = re.search(rx, title)
+        if m:
+            a = int(m.group(1))
+            b = int(m.group(2)) if kind == "ab" else a
+            return (1, a) if kind == "1a" else (a, b)
+    return None
+
+
+def cmd_news(args):
+    if not args.ref:
+        return news_all()
+    e = find_entry(args.ref)
+    if e["kind"] == "movie":
+        m = http("GET", f"{RADARR_URL}/api/v3/movie/{e['id']}", arr_key("radarr")) or {}
+        print(f"{e['ref']}  {e['title']} ({e['year']})")
+        print("   в библиотеке: " + library_now(e)[0])
+        for label, k in (("в кино с", "inCinemas"), ("цифровой релиз", "digitalRelease"), ("диск", "physicalRelease")):
+            d = parse_utc(m.get(k))
+            if d:
+                print(f"   {label}: {local_day(d)}")
+        print(f"   статус: {m.get('status')}; Radarr считает доступным к закачке: {'да' if m.get('isAvailable') else 'нет'}")
+        print(f"Искать раздачи: search {e['ref']}")
+        return 0
+    key = arr_key("sonarr")
+    s = http("GET", f"{SONARR_URL}/api/v3/series/{e['id']}", key)
+    st = series_state(s, http("GET", f"{SONARR_URL}/api/v3/episode?seriesId={e['id']}", key) or [])
+    names = search_names(e)
+    print(f"{e['ref']}  {names[0]} ({e['year']})")
+    print("   в библиотеке: " + library_now(e)[0])
+    for l in state_lines(st) or ["новых вышедших серий нет, дат следующих серий нет"]:
+        print(f"   {l}")
+    for sn, xs in sorted(st["backlog"].items()):
+        print(f"   старый сезон {sn} не скачан и не отслеживается ({len(xs)} серий) — проверить его можно с --season {sn}")
+    st["missing"].update({sn: xs for sn, xs in st["backlog"].items() if sn == args.season})
+    season = args.season if args.season is not None else (min(st["missing"]) if st["missing"] else None)
+    if season is None:
+        print("\nНа трекерах искать нечего: всё вышедшее уже в библиотеке.")
+        return 0
+    miss = sorted(x["episodeNumber"] for x in st["missing"].get(season, []))
+    aired_n = len(st["aired"].get(season, []))
+    air_year = min((x["_air"].year for x in st["aired"].get(season, [])), default=None)
+    if not miss:
+        print(f"\nВ сезоне {season} недостающих вышедших серий нет.")
+        return 0
+    print(f"\nИщу на трекерах раздачи с сериями {ranges(miss)} сезона {season} (до 2 минут)…", flush=True)
+    names, queries, notes, cands = gather_candidates(e, season, args.query)
+    for c in cands:
+        cov = title_episodes(c["title"])
+        years = [int(y) for y in re.findall(r"(?<!\d)(19\d\d|20\d\d)(?!\d)", c["title"])]
+        if cov and (cov[1] > aired_n + 1 or (air_year and years and all(abs(y - air_year) > 1 for y in years))):
+            cov = None            # «24 из 24» от другого сезона: серий больше, чем вышло, или не тот год
+        c["cov"] = cov
+        c["new"] = [m for m in miss if cov and cov[0] <= m <= cov[1]]
+    cands.sort(key=lambda c: (not c["new"], RU_RANK[c["ru"]], c["seeders"] == 0, -c["seeders"]))
+    cands = cands[:SEARCH_SHOW]
+    for n, c in enumerate(cands, 1):
+        c["n"] = n
+    save_search(e, season, cands)
+    for n in notes:
+        print(f"Замечание: {n}")
+    good = [c for c in cands if c["new"] and c["ru"] in ("да", "вер.") and c["seeders"] > 0]
+    if good:
+        print()
+        print(" №  рус    сиды    размер  серии   трекер          название")
+        for c in good:
+            t = c["title"] if len(c["title"]) <= 140 else c["title"][:137] + "…"
+            cov = f"{c['cov'][0]}–{c['cov'][1]}"
+            print(f"{c['n']:>2}  {c['ru']:<5} {c['seeders']:>5}  {gb(c['size']):>8}  {cov:<6}  {c['indexer'][:14]:<14}  {t}")
+        print()
+        print(f"Есть на трекерах: серии {ranges(m for c in good for m in c['new'])} сезона {season} с русской озвучкой.")
+        print(f"План закачки: grab {e['ref']} <№>   (номера действуют 1 час). Если такая раздача уже скачана в старом составе —")
+        print("grab сам предложит обновить её на месте и докачать только новые серии.")
+        return 0
+    ru_known = [c for c in cands if c.get("cov") and c["ru"] in ("да", "вер.")]
+    foreign = [c for c in cands if c["new"] and c["ru"] not in ("да", "вер.")]
+    print()
+    print(f"Русской раздачи с сериями {ranges(miss)} сезона {season} на трекерах пока нет.")
+    if ru_known:
+        best = max(c["cov"][1] for c in ru_known)
+        print(f"Лучшее, что есть с русской озвучкой: серии по {best}-ю.")
+    if foreign:
+        print(f"Без русской озвучки эти серии есть в {len(foreign)} раздач(ах) (смотри search {e['ref']} --season {season}).")
+    unknown = [c for c in cands if not c.get("cov") and c["ru"] in ("да", "вер.")]
+    if unknown:
+        print(f"Ещё {len(unknown)} русских раздач(и) не указывают серии в названии — их видно в search {e['ref']} --season {season}.")
+    return 0
+
+
+def news_all():
+    key = arr_key("sonarr")
+    series = http("GET", f"{SONARR_URL}/api/v3/series", key) or []
+    jf = jellyfin_view() or {}
+    with concurrent.futures.ThreadPoolExecutor(6) as ex:
+        all_eps = list(ex.map(lambda s: http("GET", f"{SONARR_URL}/api/v3/episode?seriesId={s['id']}", key) or [], series))
+    out_now, out_soon, out_tba, quiet, old = [], [], [], [], []
+    for s, eps in zip(series, all_eps):
+        st = series_state(s, eps)
+        name = (jf.get(c2h(s.get("path") or "")) or {}).get("name") or s["title"]
+        head = f"series:{s['id']:<3} {name}"
+        lines = state_lines(st)
+        for sn, xs in sorted(st["backlog"].items()):
+            old.append(f"{name} — сезон {sn} ({len(xs)} серий)")
+        if st["missing"]:
+            out_now.append((head, lines))
+        elif st["next"] or any(w for _sn, w in st["announced"]):
+            out_soon.append((min([x for x in [st["next"]["_air"] if st["next"] else None] + [w for _sn, w in st["announced"]] if x]), head, lines))
+        elif st["announced"]:
+            out_tba.append((head, lines))
+        else:
+            quiet.append(name)
+    if out_now:
+        print("ВЫШЛО, НО НЕ СКАЧАНО")
+        for head, lines in out_now:
+            print(f"  {head}")
+            for l in lines:
+                print(f"      {l}")
+        print()
+    if out_soon:
+        print("СКОРО")
+        for _when, head, lines in sorted(out_soon, key=lambda x: x[0]):
+            print(f"  {head}")
+            for l in lines:
+                print(f"      {l}")
+        print()
+    if out_tba:
+        print("ОБЪЯВЛЕНО, ДАТЫ НЕТ")
+        for head, lines in out_tba:
+            print(f"  {head} — " + "; ".join(lines))
+        print()
+    movies = [m for m in http("GET", f"{RADARR_URL}/api/v3/movie", arr_key("radarr")) or [] if not m.get("hasFile")]
+    if movies:
+        print("ФИЛЬМЫ БЕЗ ФАЙЛА")
+        for m in movies:
+            dates = []
+            for label, k in (("кино", "inCinemas"), ("цифра", "digitalRelease"), ("диск", "physicalRelease")):
+                d = parse_utc(m.get(k))
+                if d:
+                    dates.append(f"{label} {local_day(d)}")
+            avail = "можно искать" if m.get("isAvailable") else "ещё не вышел в цифре"
+            print(f"  movie:{m['id']:<4} {m.get('title')} ({m.get('year')}) — {avail}" + (f"; {', '.join(dates)}" if dates else "; дат нет"))
+        print()
+    if old:
+        print("Старые сезоны, которых нет в библиотеке (не отслеживаются, это не новости): " + "; ".join(old))
+    if quiet:
+        print(f"Без новостей ({len(quiet)}): " + ", ".join(sorted(quiet)))
+    if not (out_now or out_soon or out_tba or movies):
+        print("Новостей нет: всё вышедшее скачано, новых сезонов не объявлено.")
+    if out_now:
+        print("\nПроверить, есть ли эти серии на трекерах с русской озвучкой: news series:<номер>")
+    return 0
+
+
 def main():
+    try:
+        import signal
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # `media-ctl … | head` не должен заканчиваться трассировкой
+    except (ImportError, AttributeError, ValueError):
+        pass
     ap = argparse.ArgumentParser(prog="media-ctl", description="Операции над медиа-стеком (ryzen).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("list", help="что есть в библиотеке")
@@ -2103,6 +2491,10 @@ def main():
     p.add_argument("n", type=int, help="номер раздачи из таблицы search")
     p.add_argument("--confirm", metavar="КОД", help="код из плана закачки")
     sub.add_parser("downloads", help="что сейчас качается")
+    p = sub.add_parser("news", help="что нового: вышедшие и не скачанные серии, новые сезоны; с REF — ещё и трекеры")
+    p.add_argument("ref", nargs="?", help="series:<id> или movie:<id>; без него — сводка по всем")
+    p.add_argument("--season", type=int, metavar="N", help="проверять на трекерах этот сезон")
+    p.add_argument("--query", metavar="ТЕКСТ", help="дополнительный запрос: название как на трекере")
     args = ap.parse_args()
     try:
         if args.cmd == "list":
@@ -2118,6 +2510,8 @@ def main():
             return cmd_grab(args)
         if args.cmd == "downloads":
             return cmd_downloads(args)
+        if args.cmd == "news":
+            return cmd_news(args)
         return cmd_delete(args)
     except Fail as ex:
         print(f"ОШИБКА: {ex}")
