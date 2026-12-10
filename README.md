@@ -71,6 +71,52 @@ Access only via LAN / WireGuard (vpn.sys-lab.xyz). No public exposure — the pr
 - **Watchdog:** `scripts/watchdog-check.sh` runs from cron every minute, alerts to `flint2_watchdog_bot` on Telegram if a container is down or an HTTP probe fails.
 - **Russian-audio guard:** `scripts/rus-audio-guard.py` runs daily at 11:00 UTC (15:00 Tbilisi). Finds movies whose file has no Russian audio (Radarr CF score < 100 **and** no `rus` track per ffprobe), asks Radarr to `MoviesSearch` them (newest first, max 5/day; older than 60 days only on Mondays) and reports to Telegram. Radarr makes the grab decision itself — the script never picks a release. Skip list: `/opt/appdata/rus-audio-guard/ignore.txt` (tmdbId per line; for AVI / single-track Russian originals that carry no language tags). Test: `--dry-run -v`; end-to-end: `--force <radarrMovieId>` with a movie already at cutoff.
 
+## media-ctl — one CLI for routine operations
+
+`scripts/media-ctl.py` wraps the routine jobs on this stack (delete a title everywhere, import a stuck
+download, find a release with Russian audio, check what is new, diagnose, add a title, check audio
+tracks, see what fills the disk) into deterministic commands. It exists so that a small local model —
+or a person — only has to run one command, show the plan to the owner and wait for a yes. All the
+gotchas live in the script, not in anyone's head.
+
+Everything that changes state works the same way: without `--confirm` a command prints a **plan** and a
+one-time **code** (a hash of that plan, valid for 30 minutes); with `--confirm <code>` it executes
+exactly that plan and refuses if the state has changed since. Executed actions are logged to
+`/opt/appdata/media-ctl/actions.log`.
+
+```bash
+python3 -I /opt/media-srv/scripts/media-ctl.py list [text]            # titles with refs (movie:5, series:14), size, who watched
+python3 -I /opt/media-srv/scripts/media-ctl.py delete REF [--season N ...]
+python3 -I /opt/media-srv/scripts/media-ctl.py stuck                  # downloaded but never imported, and why
+python3 -I /opt/media-srv/scripts/media-ctl.py import HASH8 [--series N | --movie N] [--season N | --absolute]
+python3 -I /opt/media-srv/scripts/media-ctl.py search REF [--season N] [--query TEXT]
+python3 -I /opt/media-srv/scripts/media-ctl.py grab REF NUMBER        # plan: what is inside, whose dub; updates a pack in place
+python3 -I /opt/media-srv/scripts/media-ctl.py downloads
+python3 -I /opt/media-srv/scripts/media-ctl.py news [REF]             # aired but missing, next air dates, releases covering them
+python3 -I /opt/media-srv/scripts/media-ctl.py doctor [REF]           # stack health; why a title is not downloading
+python3 -I /opt/media-srv/scripts/media-ctl.py lookup TITLE           # then: add NUMBER [--season N ... | --all]  (Seerr request)
+python3 -I /opt/media-srv/scripts/media-ctl.py audio [REF] [--season N]
+python3 -I /opt/media-srv/scripts/media-ctl.py space                  # then: prune [HASH8 ...]  (torrents with no link to the library)
+```
+
+Read-only commands: `list`, `stuck`, `search`, `downloads`, `news`, `doctor`, `lookup`, `audio`, `space`.
+
+`media-skills/` is a copy of the Mac-side sources that drive this from the owner's Mac:
+
+- `bin/media-ctl` — wrapper that runs the script over ssh; `bin/home-ctl` — read-only summary of the whole
+  home setup and of backup freshness (`status`, `backups`);
+- `skills/<name>/SKILL.md` — instructions for the local model (Strata), one skill per job;
+- `shared/*.md` — glossary the skills point to; `test/` — stands that build a dummy title and torrent so
+  that delete / import / pack update can be exercised without touching the real library;
+- `install.sh` — run on the Mac from the working copy: puts the script here, the wrappers into
+  `~/.local/bin`, the skills into Strata, and refreshes this copy.
+
+`scripts/dji-sort.py` (drone footage → archive → Immich) follows the same plan-and-code pattern; it runs
+on the Mac, where the card and the archive SSD are attached.
+
+Full description in Russian, with the guards and why each exists: `HOME-INFRA.md` §6.9 (repo
+`flint2-xray-web-console`).
+
 ## Resource limits
 
 Every container in `docker-compose.yml` has `deploy.resources.limits` (memory + CPU) and most have a `healthcheck`. Approximate ceiling per container:
