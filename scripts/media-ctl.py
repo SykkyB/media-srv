@@ -24,6 +24,10 @@ REF = movie:<id> или series:<id> из вывода list.
                                        с --confirm — добавить раздачу
   media-ctl.py downloads               что сейчас качается
 
+  media-ctl.py lookup НАЗВАНИЕ         найти фильм/сериал в базе (через Seerr, названия по-русски); отмечает, что уже на сервере
+  media-ctl.py add № [--season N.. | --all] [--confirm К]
+                                       ПЛАН добавления из последнего lookup; с --confirm — заявка в Seerr, тот сам
+                                       отправляет в Radarr/Sonarr (аниме — в свою папку и профиль RUS-only)
   media-ctl.py doctor [REF]            проверка стека (диск, контейнеры, сервисы, трекеры, qBittorrent, очереди);
                                        с REF — почему этот тайтл не качается: отслеживание, выход, очередь, история, вывод
   media-ctl.py news [REF] [--season N]  что нового: вышедшие и не скачанные серии, даты следующих, новые сезоны;
@@ -2811,6 +2815,230 @@ def cmd_doctor(args):
     return doctor_title(args.ref) if args.ref else doctor_all()
 
 
+# ---------- добавление нового тайтла (заявка в Seerr) ----------
+ANIME_KEYWORD = 210024        # по этому ключевому слову TMDB Seerr отправляет сериал в аниме-папку и аниме-профиль
+LOOKUP_TTL = 60 * 60
+
+
+def seerr(method, path, body=None, timeout=60):
+    return http(method, f"{SEERR_URL}/api/v1/{path}", {"X-Api-Key": seerr_settings()["main"]["apiKey"]}, body, timeout)
+
+
+def on_server(kind, tmdb, tvdb=0):
+    for e in catalog():
+        if e["kind"] == kind and ((tmdb and e["tmdb"] == tmdb) or (tvdb and e["tvdb"] == tvdb)):
+            return e
+    return None
+
+
+def cmd_lookup(args):
+    query = " ".join(args.query).strip()
+    if not query:
+        raise Fail("после lookup нужно название, например: lookup дюна")
+    try:   # Seerr отвергает «+» вместо пробела — кодируем через %20
+        res = seerr("GET", "search?" + urllib.parse.urlencode({"query": query, "page": 1, "language": "ru"},
+                                                               quote_via=urllib.parse.quote), timeout=60) or {}
+    except urllib.error.HTTPError as ex:
+        raise Fail(f"Seerr не принял запрос «{query}» (HTTP {ex.code}). Попробуй название короче или в оригинале.")
+    have = {(e["kind"], e["tmdb"]): e for e in catalog() if e["tmdb"]}
+    items = []
+    for x in res.get("results", []):
+        if x.get("mediaType") not in ("movie", "tv"):
+            continue
+        kind = "movie" if x["mediaType"] == "movie" else "series"
+        date = (x.get("releaseDate") or x.get("firstAirDate") or "")[:10]
+        items.append({"n": len(items) + 1, "kind": kind, "tmdb": x["id"], "title": x.get("title") or x.get("name") or "?",
+                      "orig": x.get("originalTitle") or x.get("originalName") or "", "date": date,
+                      "overview": re.sub(r"\s+", " ", x.get("overview") or "")[:150], "lang": x.get("originalLanguage") or ""})
+        if len(items) >= 10:
+            break
+    if not items:
+        print(f"По запросу «{query}» ничего не найдено. Попробуй оригинальное (английское) название или уточни у хозяина.")
+        return 0
+    for it in items:
+        e = have.get((it["kind"], it["tmdb"]))
+        kind = "фильм " if it["kind"] == "movie" else "сериал"
+        name = it["title"] + (f" / {it['orig']}" if it["orig"] and norm(it["orig"]) != norm(it["title"]) else "")
+        mark = f"  — УЖЕ НА СЕРВЕРЕ: {e['ref']}" if e else ""
+        print(f"{it['n']:>2}  {kind}  {name} ({it['date'][:4] or 'год неизвестен'}){mark}")
+        if it["overview"]:
+            print(f"            {it['overview']}…")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "lookup.json"), "w") as f:
+        json.dump({"time": time.time(), "query": query, "items": items}, f, ensure_ascii=False)
+    print()
+    print("План добавления: add <№>   (номера действуют 1 час). Тайтлы с пометкой «УЖЕ НА СЕРВЕРЕ» добавлять не нужно.")
+    return 0
+
+
+def build_add(args):
+    try:
+        cache = json.load(open(os.path.join(STATE_DIR, "lookup.json")))
+    except (OSError, ValueError):
+        raise Fail("сначала найди тайтл: lookup <название>")
+    if time.time() - cache["time"] > LOOKUP_TTL:
+        raise Fail("результаты lookup устарели (старше часа). Повтори: lookup <название>")
+    it = next((x for x in cache["items"] if x["n"] == args.n), None)
+    if it is None:
+        raise Fail(f"в последнем lookup нет строки №{args.n} (есть 1–{len(cache['items'])}).")
+    st = seerr_settings()
+    now = dt.datetime.now(dt.timezone.utc)
+    plan = {"item": it, "free": shutil.disk_usage(MEDIA_HOST).free, "notes": []}
+    if it["kind"] == "movie":
+        if args.season or args.all:
+            raise Fail("--season и --all нужны только для сериалов")
+        d = seerr("GET", f"movie/{it['tmdb']}?language=ru")
+        ex = on_server("movie", it["tmdb"])
+        if ex:
+            raise Fail(f"«{it['title']}» уже есть на сервере: {ex['ref']}. Почему не качается — doctor {ex['ref']}; искать раздачу — search {ex['ref']}.")
+        cfg = next((r for r in st.get("radarr", []) if r.get("isDefault") and not r.get("is4k")), None)
+        if not cfg:
+            raise Fail("в Seerr не настроен Radarr по умолчанию. " + HANDOFF)
+        out = []
+        for c in (d.get("releases") or {}).get("results", []):
+            for r in c.get("release_dates", []):
+                when = parse_utc(r.get("release_date"))
+                if when and r.get("type") in (4, 5) and when <= now:
+                    out.append(when)
+        plan.update({"body": {"mediaType": "movie", "mediaId": it["tmdb"], "is4k": False},
+                     "where": cfg.get("activeDirectory"), "profile": cfg.get("activeProfileName"), "app": "Radarr",
+                     "title": d.get("title") or it["title"], "date": (d.get("releaseDate") or it["date"])[:10],
+                     "released": bool(out), "status": d.get("status")})
+        if not out:
+            plan["notes"].append("фильм ещё не вышел в цифре: Radarr добавит его и начнёт искать сам после цифрового релиза")
+        return plan
+    d = seerr("GET", f"tv/{it['tmdb']}?language=ru")
+    tvdb = (d.get("externalIds") or {}).get("tvdbId") or 0
+    ex = on_server("series", it["tmdb"], tvdb)
+    if ex:
+        raise Fail(f"«{it['title']}» уже есть на сервере: {ex['ref']}. Новые серии и сезоны — news {ex['ref']}; "
+                   f"почему не качается — doctor {ex['ref']}.")
+    cfg = next((r for r in st.get("sonarr", []) if r.get("isDefault") and not r.get("is4k")), None)
+    if not cfg:
+        raise Fail("в Seerr не настроен Sonarr по умолчанию. " + HANDOFF)
+    announced = [s["seasonNumber"] for s in d.get("seasons", []) if s.get("seasonNumber", 0) > 0 and not s.get("episodeCount")]
+    seasons = [s for s in d.get("seasons", []) if s.get("seasonNumber", 0) > 0 and s.get("episodeCount")]
+    listing = "; ".join(f"сезон {s['seasonNumber']}: {s.get('episodeCount', '?')} серий"
+                        + (f", с {s['airDate'][:4]}" if s.get("airDate") else ", даты нет") for s in seasons)
+    if not seasons:
+        raise Fail(f"у «{it['title']}» в базе нет ни одного сезона — добавлять нечего.")
+    if args.all:
+        want = [s["seasonNumber"] for s in seasons]
+    elif args.season:
+        want = parse_seasons(args.season)
+        bad = [n for n in want if n not in {s["seasonNumber"] for s in seasons}]
+        if bad:
+            raise Fail(f"у сериала нет сезона {bad[0]}. Есть: {listing}.")
+    elif len(seasons) == 1:
+        want = [seasons[0]["seasonNumber"]]
+    else:
+        raise Fail(f"у сериала несколько сезонов: {listing}. Спроси хозяина, какие качать, и повтори: "
+                   f"add {args.n} --season <номера через пробел>   или   add {args.n} --all")
+    anime = any(k.get("id") == ANIME_KEYWORD for k in d.get("keywords") or [])
+    use_anime = anime and cfg.get("activeAnimeDirectory")
+    eps = sum(s.get("episodeCount") or 0 for s in seasons if s["seasonNumber"] in want)
+    plan.update({"body": {"mediaType": "tv", "mediaId": it["tmdb"], "tvdbId": tvdb, "seasons": want, "is4k": False},
+                 "where": cfg.get("activeAnimeDirectory") if use_anime else cfg.get("activeDirectory"),
+                 "profile": cfg.get("activeAnimeProfileName") if use_anime else cfg.get("activeProfileName"),
+                 "app": "Sonarr", "title": d.get("name") or it["title"], "date": (d.get("firstAirDate") or it["date"])[:10],
+                 "anime": anime, "want": want, "eps": eps, "listing": listing, "status": d.get("status"), "tvdb": tvdb})
+    if announced:
+        plan["notes"].append(f"сезон {', '.join(map(str, announced))} только объявлен, серий в базе ещё нет — его добавить пока нельзя")
+    if not tvdb:
+        plan["notes"].append("у сериала нет номера TVDB — Sonarr может его не принять")
+    if "RUS-only" in (plan["profile"] or ""):
+        plan["notes"].append("профиль берёт только раздачи с русской озвучкой: если её ещё нет, сериал добавится, но качаться не начнёт")
+    if eps > 60:
+        plan["notes"].append(f"это {eps} серий — закачка может занять десятки гигабайт")
+    return plan
+
+
+def print_add_plan(plan):
+    it = plan["item"]
+    kind = "фильм" if it["kind"] == "movie" else ("аниме-сериал" if plan.get("anime") else "сериал")
+    name = plan["title"] + (f" / {it['orig']}" if it["orig"] and norm(it["orig"]) != norm(plan["title"]) else "")
+    print(f"Что:      {kind} «{name}» ({plan['date'][:4] or 'год неизвестен'})")
+    if it["overview"]:
+        print(f"          {it['overview']}…")
+    if it["kind"] == "series":
+        print(f"Сезоны:   в сериале — {plan['listing']}")
+        print(f"Добавляю: сезон(ы) {', '.join(map(str, plan['want']))} — {plan['eps']} серий")
+    else:
+        when = parse_utc(plan["date"] + "T12:00:00Z") if plan["date"] else None
+        print(f"Выход:    {local_day(when) if when else 'дата неизвестна'}; в цифре уже вышел: {'да' if plan['released'] else 'нет'}")
+    print(f"Куда:     {plan['app']}, папка {c2h(plan['where'] or '?')}, профиль качества «{plan['profile']}»")
+    print(f"Место:    сейчас свободно {gb(plan['free'])}")
+    for n in plan["notes"]:
+        print(f"Замечание: {n}")
+    print()
+    print(f"Как: заявка в Seerr от имени хозяина → {plan['app']} добавит тайтл и сразу начнёт искать раздачу сам.")
+    print("     Что он найдёт и скачает, решает он; проверить через несколько минут — doctor <ссылка>.")
+
+
+def cmd_add(args):
+    plan = build_add(args)
+    it = plan["item"]
+    sig = json.dumps([it["kind"], it["tmdb"], plan["body"].get("seasons")], sort_keys=True)
+    token = hashlib.sha256(sig.encode()).hexdigest()[:8]
+    token_file = os.path.join(STATE_DIR, "tokens", token)
+    state = f"add {it['kind']} {it['tmdb']}"
+    cmdline = f"add {args.n}" + (f" --season {' '.join(map(str, plan['want']))}" if it["kind"] == "series" else "")
+    if not args.confirm:
+        print("ПЛАН ДОБАВЛЕНИЯ — пока ничего не добавлено.\n")
+        print_add_plan(plan)
+        os.makedirs(os.path.dirname(token_file), exist_ok=True)
+        with open(token_file, "w") as f:
+            f.write(state)
+        print()
+        print("Покажи этот план хозяину целиком и дождись его явного «да».")
+        print(f"Выполнить: {cmdline} --confirm {token}   (код действует 30 минут)")
+        return 0
+    try:
+        fresh = time.time() - os.path.getmtime(token_file) < CONFIRM_TTL and open(token_file).read().strip() == state
+    except OSError:
+        fresh = False
+    if args.confirm != token or not fresh:
+        print("ОТКАЗ: код подтверждения не подходит (план изменился, код устарел или он от другого тайтла).")
+        print("Ничего не добавлено. Запусти add без --confirm и покажи хозяину новый план.")
+        return 1
+    try:
+        os.remove(token_file)
+    except OSError:
+        pass
+    log_action(f"START add {it['kind']} tmdb={it['tmdb']} «{plan['title']}» seasons={plan['body'].get('seasons')}")
+    try:
+        req = seerr("POST", "request", plan["body"], timeout=90) or {}
+    except urllib.error.HTTPError as ex:
+        detail = ""
+        try:
+            detail = json.loads(ex.read().decode()).get("message", "")
+        except Exception:  # noqa: BLE001
+            pass
+        log_action(f"FAIL add tmdb={it['tmdb']}: HTTP {ex.code} {detail}")
+        print(f"ОШИБКА: Seerr не принял заявку (HTTP {ex.code} {detail}). Ничего не добавлено.")
+        print(HANDOFF)
+        return 1
+    kind = it["kind"]
+    found = None
+    for _ in range(12):          # Seerr передаёт заявку в Radarr/Sonarr не мгновенно
+        time.sleep(5)
+        found = on_server(kind, it["tmdb"], plan.get("tvdb", 0))
+        if found:
+            break
+    log_action(f"DONE add {kind} tmdb={it['tmdb']} request={req.get('id')} ref={found['ref'] if found else None}")
+    if not found:
+        print(f"Заявка №{req.get('id')} в Seerr создана, но в {plan['app']} тайтл пока не появился.")
+        print("Подожди минуту и проверь командой list. Если так и не появится — " + HANDOFF)
+        return 2
+    print(f"ГОТОВО: «{plan['title']}» добавлен — {found['ref']} ({plan['app']}, профиль «{plan['profile']}»).")
+    if kind == "movie" and not plan.get("released"):
+        print(f"Фильм ещё не вышел в цифре: Radarr начнёт искать его сам после релиза. Состояние: doctor {found['ref']}")
+        return 0
+    print(f"{plan['app']} сейчас сам ищет раздачу. Через несколько минут проверь: doctor {found['ref']}")
+    print(f"Если сам не найдёт русскую — search {found['ref']}" + (" --season <N>" if kind == "series" else "") + ".")
+    return 0
+
+
 def main():
     try:
         import signal
@@ -2843,6 +3071,13 @@ def main():
     p.add_argument("n", type=int, help="номер раздачи из таблицы search")
     p.add_argument("--confirm", metavar="КОД", help="код из плана закачки")
     sub.add_parser("downloads", help="что сейчас качается")
+    p = sub.add_parser("lookup", help="найти фильм или сериал по названию, чтобы добавить на сервер")
+    p.add_argument("query", nargs="*", help="название, по-русски или в оригинале")
+    p = sub.add_parser("add", help="план добавления тайтла из последнего lookup; с --confirm — добавить")
+    p.add_argument("n", type=int, help="номер строки из lookup")
+    p.add_argument("--season", nargs="+", action="extend", metavar="N", help="для сериала: какие сезоны качать")
+    p.add_argument("--all", action="store_true", help="для сериала: все сезоны")
+    p.add_argument("--confirm", metavar="КОД", help="код из плана добавления")
     p = sub.add_parser("doctor", help="проверка медиасервера; с REF — почему тайтл не качается")
     p.add_argument("ref", nargs="?", help="movie:<id> или series:<id>; без него — общая проверка")
     p = sub.add_parser("news", help="что нового: вышедшие и не скачанные серии, новые сезоны; с REF — ещё и трекеры")
@@ -2868,6 +3103,10 @@ def main():
             return cmd_news(args)
         if args.cmd == "doctor":
             return cmd_doctor(args)
+        if args.cmd == "lookup":
+            return cmd_lookup(args)
+        if args.cmd == "add":
+            return cmd_add(args)
         return cmd_delete(args)
     except Fail as ex:
         print(f"ОШИБКА: {ex}")
