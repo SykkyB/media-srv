@@ -24,6 +24,11 @@ REF = movie:<id> или series:<id> из вывода list.
                                        с --confirm — добавить раздачу
   media-ctl.py downloads               что сейчас качается
 
+  media-ctl.py space                   чем занят диск: библиотека, закачки сверх неё, самое большое, раздачи без связи
+                                       с библиотекой (старые версии после апгрейда, остатки удалённых тайтлов), файлы без раздачи
+  media-ctl.py prune [КОД…] [--confirm К]  ПЛАН удаления таких раздач (всех или выбранных) вместе с данными; библиотека не меняется.
+                                       Не берёт: качающиеся, стоящие в очереди Sonarr/Radarr, завершённые < 48 ч назад,
+                                       и любые, где хоть один файл связан с библиотекой
   media-ctl.py audio [REF] [--season N] звуковые дорожки: без REF — что в библиотеке без русской (по данным Sonarr/Radarr,
                                        диск не читается); с REF — дорожки тайтла, для фильма и одного сезона ещё и названия
                                        дорожек (студия озвучки) через mediainfo
@@ -3198,6 +3203,219 @@ def audio_title(e, season):
     return 0
 
 
+# ---------- место на диске и раздачи без связи с библиотекой ----------
+PRUNE_MIN_AGE_H = float(os.environ.get("MEDIA_CTL_PRUNE_MIN_AGE_H", "48"))   # переменная — только для стенда
+BUSY_STATES = ("downloading", "stalledDL", "metaDL", "queuedDL", "forcedDL", "allocating", "moving", "checkingDL",
+               "checkingUP", "checkingResumeData", "forcedMetaDL")
+
+
+def tree_inodes(root):
+    out = {}
+    if os.path.isdir(root):
+        out.update(walk_inodes(root))
+    return out
+
+
+def orphan_torrents(lib):
+    """Скачанные раздачи, ни один файл которых не связан с библиотекой. -> (сироты, {hash: stat-файлы всех раздач})
+    Защита: не трогаем качающиеся, стоящие в очереди Sonarr/Radarr (у неразложенной раздачи ссылок тоже нет)
+    и завершённые меньше PRUNE_MIN_AGE_H часов назад."""
+    torrents = qb("torrents/info") or []
+    queued = set(queue_by_hash("series")) | set(queue_by_hash("movie"))
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        files = dict(zip([t["hash"].lower() for t in torrents], ex.map(torrent_files, torrents)))
+    titles = {e["ref"]: e for e in catalog()}
+    out = []
+    for t in torrents:
+        h = t["hash"].lower()
+        fs = files[h]
+        if not fs or t.get("progress", 0) < 1 or t["state"] in BUSY_STATES or h in queued:
+            continue
+        if any((st.st_dev, st.st_ino) in lib or st.st_nlink > 1 for _p, st in fs):
+            continue
+        done = t.get("completion_on") or t.get("added_on") or 0
+        age_h = (time.time() - done) / 3600 if done > 0 else 1e9
+        if age_h < PRUNE_MIN_AGE_H:
+            continue
+        why = "тайтла нет в библиотеке (удалён) или раздача добавлена вручную"
+        if not video_files(fs):
+            why = "в раздаче нет видео (звуковые дорожки или допматериалы)"
+        else:
+            for kind in ("series", "movie"):
+                app, url = arr_app(kind)
+                try:
+                    recs = (http("GET", f"{url}/api/v3/history?downloadId={h.upper()}&pageSize=20", arr_key(app)) or {}).get("records", [])
+                except Exception:  # noqa: BLE001
+                    recs = []
+                tid = next((r.get("seriesId") or r.get("movieId") for r in recs if r.get("seriesId") or r.get("movieId")), None)
+                if tid and f"{kind}:{tid}" in titles:
+                    e = titles[f"{kind}:{tid}"]
+                    why = f"старая версия «{e['title']}» [{e['ref']}] — в библиотеке её заменила другая"
+                    break
+        tracker = urllib.parse.urlparse(t.get("tracker") or "").hostname or ""
+        out.append({"hash": h, "name": t["name"], "size": sum(st.st_size for _p, st in fs), "ratio": t.get("ratio", 0),
+                    "age_d": age_h / 24, "category": t.get("category") or "—", "why": why, "tracker": tracker,
+                    "path": c2h(t.get("content_path") or "")})
+    out.sort(key=lambda o: -o["size"])
+    return out, files
+
+
+def orphan_line(o):
+    ratio = f"раздано {o['ratio']:.1f}×"
+    return (f"{o['hash'][:8]}  {gb(o['size']):>9}  {ratio:<12} {o['age_d']:>4.0f} дн.  {o['name'][:70]}\n"
+            f"            {o['why']}")
+
+
+def cmd_space(_args):
+    if not os.path.ismount(MEDIA_HOST):
+        raise Fail(f"{MEDIA_HOST} не смонтирован. {HANDOFF}")
+    du = shutil.disk_usage(MEDIA_HOST)
+    lib = {}
+    per_root = {}
+    for r in LIB_ROOTS:
+        ino = tree_inodes(os.path.join(MEDIA_HOST, r))
+        per_root[r] = sum(v[0] for v in ino.values())
+        lib.update(ino)
+    dl = tree_inodes(os.path.join(MEDIA_HOST, "downloads"))
+    shared = sum(v[0] for k, v in dl.items() if k in lib)
+    dl_only = sum(v[0] for k, v in dl.items() if k not in lib)
+    orphans, files = orphan_torrents(lib)
+    in_torrent = {(st.st_dev, st.st_ino) for fs in files.values() for _p, st in fs}
+    loose = {k: v for k, v in dl.items() if k not in lib and k not in in_torrent}
+    print(f"ДИСК {MEDIA_HOST}: занято {gb(du.used)} из {gb(du.total)} ({100 * du.used / du.total:.0f}%), свободно {gb(du.free)}\n")
+    names = {"movies": "фильмы", "tv": "сериалы", "anime": "аниме"}
+    print(f"Библиотека: {gb(sum(per_root.values()))} — " + ", ".join(f"{names[r]} {gb(per_root[r])}" for r in LIB_ROOTS))
+    print(f"Закачки:    {gb(dl_only)} сверх библиотеки (ещё {gb(shared)} — те же файлы, что в библиотеке, места не занимают)")
+    other = []
+    for d in sorted(os.listdir(MEDIA_HOST)):
+        p = os.path.join(MEDIA_HOST, d)
+        if d in LIB_ROOTS or d in ("downloads", "lost+found") or not os.path.isdir(p):
+            continue
+        size = sum(v[0] for v in tree_inodes(p).values())
+        if size > 2**30:
+            other.append(f"{d} {gb(size)}")
+    if other:
+        print("Прочее:     " + ", ".join(other))
+    jf = jellyfin_view() or {}
+    big = sorted(catalog(), key=lambda e: -e["size"])[:8]
+    print("\nСамое большое в библиотеке:")
+    for e in big:
+        if not e["size"]:
+            continue
+        j = jf.get(e["path"])
+        print(f"   {e['ref']:<10} {gb(e['size']):>9}  {(j['name'] if j else e['title'])[:50]} — {watch_text(j)}")
+    print()
+    if orphans:
+        total = sum(o["size"] for o in orphans)
+        print(f"РАЗДАЧИ БЕЗ СВЯЗИ С БИБЛИОТЕКОЙ: {len(orphans)} шт., {gb(total)} — их данные лежат только в закачках")
+        for o in orphans:
+            print("   " + orphan_line(o))
+        print()
+        print("План удаления всех: prune      выбранных: prune <код> <код> …")
+    else:
+        print("Раздач без связи с библиотекой нет.")
+    if loose:
+        size = sum(v[0] for v in loose.values())
+        tops = {}
+        for _k, (sz, p) in loose.items():
+            rel = os.path.relpath(p, os.path.join(MEDIA_HOST, "downloads")).split(os.sep)
+            tops["/".join(rel[:3])] = tops.get("/".join(rel[:3]), 0) + sz
+        print(f"\nФайлы в закачках, не принадлежащие ни одной раздаче: {gb(size)}")
+        for name, sz in sorted(tops.items(), key=lambda kv: -kv[1])[:6]:
+            print(f"   {gb(sz):>9}  downloads/{name}")
+        print("   Эти файлы media-ctl не удаляет — это задача для Claude.")
+    print("\nОсвободить место удалением досмотренного: delete <ссылка> (скилл media-delete).")
+    return 0
+
+
+def cmd_prune(args):
+    lib = {}
+    for r in LIB_ROOTS:
+        lib.update(tree_inodes(os.path.join(MEDIA_HOST, r)))
+    orphans, _files = orphan_torrents(lib)
+    by8 = {}
+    if args.hashes:
+        pick = []
+        for ref in args.hashes:
+            ref = ref.lower()
+            hit = [o for o in orphans if o["hash"].startswith(ref)]
+            if len(hit) != 1:
+                raise Fail(f"раздача {ref} не из списка «без связи с библиотекой» (она связана с библиотекой, качается, стоит в очереди "
+                           "или завершена меньше двух суток назад) — этой командой не удаляется. Список: space")
+            pick.append(hit[0])
+        orphans = list({o["hash"]: o for o in pick}.values())
+    if not orphans:
+        print("Раздач без связи с библиотекой нет — удалять нечего.")
+        return 0
+    total = sum(o["size"] for o in orphans)
+    sig = json.dumps(sorted(o["hash"] for o in orphans))
+    token = hashlib.sha256(("prune" + sig).encode()).hexdigest()[:8]
+    token_file = os.path.join(STATE_DIR, "tokens", token)
+    cmdline = "prune" + ("".join(" " + o["hash"][:8] for o in orphans) if args.hashes else "")
+    if not args.confirm:
+        print("ПЛАН ЧИСТКИ РАЗДАЧ — пока ничего не удалено.\n")
+        print(f"Удаляю из qBittorrent вместе с данными {len(orphans)} раздач(и), ни один файл которых не связан с библиотекой:")
+        for o in orphans:
+            print("   " + orphan_line(o))
+        low = [o for o in orphans if o["ratio"] < 1 and re.search(r"(rutracker|t-ru\.org|kinozal|nnm)", o["tracker"])]
+        print()
+        print(f"Освободится: ~{gb(total)} (сейчас свободно {gb(shutil.disk_usage(MEDIA_HOST).free)})")
+        print("Библиотека не меняется: фильмы и серии в Jellyfin остаются как есть.")
+        if low:
+            print(f"Замечание: {len(low)} раздач(и) с русских трекеров розданы меньше, чем скачаны — после удаления рейтинг на трекере не вырастет.")
+        os.makedirs(os.path.dirname(token_file), exist_ok=True)
+        with open(token_file, "w") as f:
+            f.write("prune")
+        print()
+        print("Покажи этот план хозяину целиком и дождись его явного «да».")
+        print(f"Выполнить: {cmdline} --confirm {token}   (код действует 30 минут)")
+        return 0
+    try:
+        fresh = time.time() - os.path.getmtime(token_file) < CONFIRM_TTL and open(token_file).read().strip() == "prune"
+    except OSError:
+        fresh = False
+    if args.confirm != token or not fresh:
+        print("ОТКАЗ: код подтверждения не подходит (список раздач изменился или код устарел).")
+        print("Ничего не удалено. Запусти prune без --confirm и покажи хозяину новый план.")
+        return 1
+    try:
+        os.remove(token_file)
+    except OSError:
+        pass
+    free_before = shutil.disk_usage(MEDIA_HOST).free
+    log_action(f"START prune {[o['hash'][:8] for o in orphans]} total={total}")
+    hashes = "|".join(o["hash"] for o in orphans)
+    problems = []
+    try:
+        qb("torrents/delete", post=f"hashes={hashes}&deleteFiles=true")
+        left = None
+        for _ in range(12):
+            time.sleep(5)
+            left = qb(f"torrents/info?hashes={hashes}") or []
+            if not left and not any(o["path"] and os.path.lexists(o["path"]) for o in orphans):
+                break
+        if left:
+            problems.append("qBittorrent не удалил раздачи: " + ", ".join(t["hash"][:8] for t in left))
+        for o in orphans:
+            if o["path"] and os.path.lexists(o["path"]):
+                problems.append(f"данные раздачи остались на диске: {o['path']}")
+    except Exception as ex:  # noqa: BLE001
+        problems.append(f"qBittorrent: {ex}")
+    free_after = shutil.disk_usage(MEDIA_HOST).free
+    print(f"Удалено раздач: {len(orphans) - len(left or []) if not any('qBittorrent:' in p for p in problems) else 0} из {len(orphans)}.")
+    print(f"Освободилось: {gb(max(0, free_after - free_before))}. Свободно теперь: {gb(free_after)}.")
+    if problems:
+        log_action(f"PARTIAL prune: {problems}")
+        print("\nВЫПОЛНЕНО ЧАСТИЧНО. Осталось:")
+        for p in problems:
+            print(f"   - {p}")
+        print(HANDOFF)
+        return 2
+    log_action(f"DONE prune freed={free_after - free_before}")
+    print("ГОТОВО: библиотека не тронута.")
+    return 0
+
+
 def main():
     try:
         import signal
@@ -3230,6 +3448,10 @@ def main():
     p.add_argument("n", type=int, help="номер раздачи из таблицы search")
     p.add_argument("--confirm", metavar="КОД", help="код из плана закачки")
     sub.add_parser("downloads", help="что сейчас качается")
+    sub.add_parser("space", help="чем занят диск: библиотека, закачки, раздачи без связи с библиотекой")
+    p = sub.add_parser("prune", help="план удаления раздач без связи с библиотекой; с --confirm — удалить")
+    p.add_argument("hashes", nargs="*", help="коды раздач из space (первые 8 символов); без них — все")
+    p.add_argument("--confirm", metavar="КОД", help="код из плана чистки")
     p = sub.add_parser("audio", help="звуковые дорожки: что в библиотеке без русской; с REF — дорожки тайтла")
     p.add_argument("ref", nargs="?", help="movie:<id> или series:<id>; без него — вся библиотека")
     p.add_argument("--season", type=int, metavar="N", help="для сериала: только этот сезон, с названиями дорожек")
@@ -3267,6 +3489,10 @@ def main():
             return cmd_doctor(args)
         if args.cmd == "audio":
             return cmd_audio(args)
+        if args.cmd == "space":
+            return cmd_space(args)
+        if args.cmd == "prune":
+            return cmd_prune(args)
         if args.cmd == "lookup":
             return cmd_lookup(args)
         if args.cmd == "add":

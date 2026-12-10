@@ -8,11 +8,21 @@
              суффикс _N при коллизии имён, SHA-256-верификация копии.
   sync     — печатает (и с --run выполняет rsync) команды долива на ryzen + скан Immich + альбомы.
 
-Примеры:
-  dji-sort.py analyze --src /Volumes/SD_Card/DCIM --archive /Volumes/NVME-SSD/DJI --plan plan.json
-  # отредактировать в plan.json поле "folder" у кластеров (по умолчанию — предложение геокодера), затем:
-  dji-sort.py execute --plan plan.json
-  dji-sort.py sync --archive /Volumes/NVME-SSD/DJI --run
+  status   — что подключено (карта, архив, exiftool, ryzen) и есть ли готовый план.
+  show     — таблица плана и код подтверждения для execute.
+  name     — задать папку кластеру плана (вместо правки plan.json руками).
+
+Обычный цикл (пути по умолчанию: карта /Volumes/*/DCIM/DJI_001, архив /Volumes/NVME-SSD/DJI,
+план ~/.cache/dji-sort/plan.json):
+  dji-sort.py status
+  dji-sort.py analyze                 # печатает таблицу кластеров с предложенными папками
+  dji-sort.py name 1 GEO_Jinvali_06.09.2026
+  dji-sort.py show                    # таблица + код
+  dji-sort.py execute --confirm КОД   # копирует на SSD с проверкой SHA-256; с карты ничего не удаляет
+  dji-sort.py sync --run              # зеркало на ryzen + скан Immich + альбомы
+
+Карта дрона только читается: файлы копируются, удаления с карты в скрипте нет вообще.
+Папка DCIM/HYPERLAPSE (покадровые JPG) пропускается.
 
 Зависимости: python3 (stdlib), exiftool в PATH, сеть для Nominatim (analyze).
 GPS: фото — EXIF; видео Mini 3 Pro / Mini 2 — из .SRT-сайдкара или самого MP4; видео Mini 5 Pro без
@@ -30,6 +40,87 @@ COUNTRY_CC = {'Georgia': 'GEO', 'Turkey': 'TUR', 'Türkiye': 'TUR', 'Bulgaria': 
               'United Arab Emirates': 'UAE', 'Thailand': 'THA'}
 CLUSTER_KM = 3.0
 CACHE = os.path.expanduser('~/.cache/dji-sort/archive-hashes.json')
+DEFAULT_ARCHIVE = '/Volumes/NVME-SSD/DJI'
+DEFAULT_PLAN = os.path.expanduser('~/.cache/dji-sort/plan.json')
+FOLDER_RE = re.compile(r'^[A-Z]{2,3}_[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*_(\d{2})\.(\d{2})\.(\d{4})$')
+
+
+def exiftool_path():
+    """exiftool ставится через Homebrew, а его каталог не всегда есть в PATH запускающей программы."""
+    return shutil.which('exiftool') or next((p for p in ('/opt/homebrew/bin/exiftool', '/usr/local/bin/exiftool') if os.path.exists(p)), None)
+
+
+def die(msg):
+    print('ОШИБКА: ' + msg)
+    sys.exit(1)
+
+
+def find_card():
+    """Карта дрона: первый том с DCIM/DJI_001 (Mini 5 Pro) либо с DCIM/100MEDIA (Mini 3 Pro)."""
+    for sub in ('DCIM/DJI_001', 'DCIM/100MEDIA'):
+        for v in sorted(os.listdir('/Volumes')) if os.path.isdir('/Volumes') else []:
+            p = os.path.join('/Volumes', v, sub)
+            if os.path.isdir(p) and not p.startswith(DEFAULT_ARCHIVE.rsplit('/', 1)[0] + '/'):
+                return p
+    return None
+
+
+def check_archive(archive):
+    """Архив должен быть настоящим подключённым диском: иначе makedirs создаст /Volumes/NVME-SSD на системном."""
+    m = re.match(r'^(/Volumes/[^/]+)', archive)
+    if m and not os.path.ismount(m.group(1)):
+        die(f'диск архива {m.group(1)} не подключён. Подключи SSD и повтори.')
+    if not os.path.isdir(archive):
+        die(f'папки архива {archive} нет.')
+
+
+def gb(n):
+    return f'{n / 2**30:.1f} ГБ' if n >= 2**30 else f'{n / 2**20:.0f} МБ'
+
+
+def plan_code(plan):
+    sig = json.dumps([plan.get('archive'), plan.get('mode'),
+                      [[c['folder'], sorted((f['path'], f['size']) for f in c['files'])] for c in plan['clusters']]], sort_keys=True)
+    return hashlib.sha256(sig.encode()).hexdigest()[:8]
+
+
+def load_plan(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        die(f'плана нет ({path}). Сначала: analyze')
+
+
+def print_plan(plan, path):
+    print(f"Источник: {plan['src']}")
+    print(f"Архив:    {plan['archive']}  (режим: {'перемещение' if plan['mode'] == 'move' else 'копирование, источник не меняется'})")
+    print(f"Уже есть в архиве (пропущу): {len(plan.get('duplicates', []))} файл(ов)")
+    if not plan['clusters']:
+        print('\nНовых файлов нет — раскладывать нечего.')
+        return
+    print()
+    unnamed = 0
+    for n, c in enumerate(plan['clusters'], 1):
+        fs = c['files']
+        photos = sum(1 for f in fs if f['path'].lower().endswith(('.jpg', '.jpeg', '.dng')))
+        videos = sum(1 for f in fs if f['path'].lower().endswith(('.mp4', '.mov')))
+        times = sorted(f['dt'][11:16] for f in fs if f.get('dt'))
+        where = f"{c['center'][0]:.4f}, {c['center'][1]:.4f}" if c.get('center') else 'координат нет'
+        geo = c.get('geo') or {}
+        exists = os.path.isdir(os.path.join(plan['archive'], c['folder']))
+        bad = not FOLDER_RE.match(c['folder']) or c['folder'].startswith('XX_') or 'Unknown' in c['folder'] or 'UNKNOWN' in c['folder']
+        unnamed += bad
+        print(f"{n}. {c['date']}  {times[0] if times else '??:??'}–{times[-1] if times else '??:??'}  фото {photos}, видео {videos}, "
+              f"всего {gb(sum(f['size'] for f in fs))}")
+        print(f"   место: {where}" + (f" — геокодер: {geo.get('place')} ({geo.get('cc')})" if geo.get('place') else ''))
+        print(f"   папка: {c['folder']}" + ('  ← НУЖНО НАЗВАТЬ' if bad else '') + ('  (уже есть в архиве — файлы добавятся в неё)' if exists else ''))
+    print()
+    if unnamed:
+        print(f'Папок без нормального имени: {unnamed}. Имя даёт хозяин: name <№> <CC>_<Место>_<ДД.ММ.ГГГГ>')
+    else:
+        print(f'Раскладка: execute --confirm {plan_code(plan)}')
+
 UA = 'dji-sort/1.0 (home-lab; personal drone archive)'
 RETRY_ERRNOS = {errno.EINVAL, errno.EIO, errno.EAGAIN}
 
@@ -63,7 +154,7 @@ def sha256(path, bufsize=8 * 1024 * 1024):
 def walk_media(root):
     out = []
     for dp, dns, fns in os.walk(root):
-        dns[:] = [d for d in dns if not d.startswith('.') and d not in ('_dubli', 'DJI_quarantine')]
+        dns[:] = [d for d in dns if not d.startswith('.') and d not in ('_dubli', 'DJI_quarantine', 'HYPERLAPSE')]
         for fn in fns:
             if fn.startswith('.') or fn.startswith('._'):
                 continue
@@ -85,7 +176,7 @@ def exif_batch(paths):
     for i in range(0, len(paths), 200):
         chunk = paths[i:i + 200]
         try:
-            out = subprocess.run(['exiftool', *tags, *chunk], capture_output=True, text=True, timeout=600).stdout
+            out = subprocess.run([exiftool_path() or 'exiftool', *tags, *chunk], capture_output=True, text=True, timeout=600).stdout
             for rec in json.loads(out or '[]'):
                 res[rec.get('SourceFile')] = rec
         except Exception as e:
@@ -290,6 +381,17 @@ def propose_folder(cl):
 
 # ---------- commands ----------
 def cmd_analyze(a):
+    a.src = a.src or find_card()
+    if not a.src:
+        die('карта дрона не найдена (нет /Volumes/*/DCIM/DJI_001). Вставь карту или укажи --src.')
+    if not os.path.isdir(a.src):
+        die(f'источника {a.src} нет.')
+    check_archive(a.archive)
+    if not exiftool_path():
+        die('нет программы exiftool — без неё не прочитать дату и координаты съёмки. Установка: brew install exiftool')
+    if a.move and not os.path.realpath(a.src).startswith(os.path.realpath(a.archive) + os.sep):
+        die('--move разрешён только для разбора папок внутри самого архива. С карты и из других мест файлы только копируются.')
+    os.makedirs(os.path.dirname(a.plan) or '.', exist_ok=True)
     files = walk_media(a.src)
     log(f'{len(files)} media files in {a.src}')
     enrich(files)
@@ -310,7 +412,8 @@ def cmd_analyze(a):
         log(f'  {folder}: {len(cl["files"])} files')
     with open(a.plan, 'w') as fh:
         json.dump(plan, fh, indent=1, ensure_ascii=False)
-    log(f'plan written: {a.plan} — проверь/поправь "folder" у кластеров, затем execute')
+    log(f'plan written: {a.plan}')
+    print_plan(plan, a.plan)
 
 
 def unique_dest(dest_dir, name, src_size, src_hash):
@@ -328,9 +431,58 @@ def unique_dest(dest_dir, name, src_size, src_hash):
     return cand
 
 
+def cmd_show(a):
+    print_plan(load_plan(a.plan), a.plan)
+
+
+def cmd_name(a):
+    plan = load_plan(a.plan)
+    if not 1 <= a.n <= len(plan['clusters']):
+        die(f"в плане нет кластера №{a.n} (есть 1–{len(plan['clusters'])}).")
+    c = plan['clusters'][a.n - 1]
+    m = FOLDER_RE.match(a.folder)
+    if not m:
+        die(f'«{a.folder}» не по образцу <CC>_<Место>_<ДД.ММ.ГГГГ>: латиница, без пробелов, например GEO_Jinvali_06.09.2026')
+    want = f'{c["date"][8:10]}.{c["date"][5:7]}.{c["date"][0:4]}' if re.match(r'\d{4}-\d{2}-\d{2}', c['date']) else None
+    got = '.'.join(m.groups())
+    if want and got != want and not a.any_date:
+        die(f'дата в имени ({got}) не совпадает с датой съёмки ({want}). Если так и задумано — повтори с --any-date.')
+    c['folder'] = a.folder
+    with open(a.plan, 'w') as fh:
+        json.dump(plan, fh, indent=1, ensure_ascii=False)
+    print(f'Кластер №{a.n} → {a.folder}\n')
+    print_plan(plan, a.plan)
+
+
+def cmd_status(a):
+    card = find_card()
+    print('Карта дрона: ' + (f'{card} — файлов {len(walk_media(card))}' if card else 'не найдена (нет /Volumes/*/DCIM/DJI_001)'))
+    vol = re.match(r'^(/Volumes/[^/]+)', a.archive)
+    if (vol and not os.path.ismount(vol.group(1))) or not os.path.isdir(a.archive):
+        print(f'Архив:       {a.archive} — НЕ подключён')
+    else:
+        folders = [d for d in os.listdir(a.archive) if os.path.isdir(os.path.join(a.archive, d)) and not d.startswith(('.', '_'))]
+        free = shutil.disk_usage(a.archive).free
+        print(f'Архив:       {a.archive} — папок {len(folders)}, свободно {gb(free)}')
+    print('exiftool:    ' + ('есть' if exiftool_path() else 'НЕТ — без него analyze не работает'))
+    rc = subprocess.call(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6', a.host, 'true'], stderr=subprocess.DEVNULL)
+    print(f'Сервер {a.host}: ' + ('на связи' if rc == 0 else 'НЕ отвечает — sync не пройдёт'))
+    try:
+        with open(a.plan) as fh:
+            plan = json.load(fh)
+        print(f"План:        есть, от {plan.get('created', '?')[:16].replace('T', ' ')}, кластеров {len(plan['clusters'])} (посмотреть: show)")
+    except (OSError, ValueError):
+        print('План:        нет (создать: analyze)')
+
+
 def cmd_execute(a):
-    with open(a.plan) as fh:
-        plan = json.load(fh)
+    plan = load_plan(a.plan)
+    check_archive(plan['archive'])
+    for n, c in enumerate(plan['clusters'], 1):
+        if not FOLDER_RE.match(c['folder']) or c['folder'].startswith('XX_') or 'Unknown' in c['folder']:
+            die(f"у кластера №{n} нет нормального имени папки («{c['folder']}»). Имя даёт хозяин: name {n} <CC>_<Место>_<ДД.ММ.ГГГГ>")
+    if a.confirm != plan_code(plan):
+        die('код подтверждения не подходит (план изменился или код не указан). Покажи хозяину план заново: show')
     archive, move = plan['archive'], plan['mode'] == 'move'
     done = skipped = failed = 0
     for cl in plan['clusters']:
@@ -364,12 +516,19 @@ def cmd_execute(a):
             done += 1
             log(f'  {"moved" if move else "copied"} {os.path.relpath(dest, archive)}')
     log(f'done={done} skipped(identical exists)={skipped} failed={failed}')
+    print(f"Скопировано: {done}, уже было: {skipped}, не удалось: {failed}. Каждая копия сверена по SHA-256."
+          + ('' if move else ' Источник не менялся.'))
+    if failed:
+        print('ЧАСТЬ ФАЙЛОВ НЕ СКОПИРОВАНА — смотри строки выше. Повтор execute безопасен: готовое пропускается.')
+    else:
+        print('Дальше: sync --run — зеркало на сервер, скан Immich и альбомы.')
     sys.exit(1 if failed else 0)
 
 
 def cmd_sync(a):
     """rsync архива на ryzen; с --run дополнительно (если на ryzen есть файл ключа) — скан библиотеки и альбомы.
     Ключ читается на самом ryzen (cat в подшелле), на Mac и в вывод не попадает."""
+    check_archive(a.archive)
     rs = ['rsync', '-a', '--exclude=.DS_Store', '--exclude=._*', a.archive.rstrip('/') + '/', f'{a.host}:{a.remote}/']
     psql = 'docker exec immich_postgres psql -U postgresimi -d immich -tAc'
     cnt = f'{psql} "select count(*) from asset where \\"libraryId\\"=\'{a.library}\' and \\"deletedAt\\" is null"'
@@ -398,18 +557,33 @@ def cmd_sync(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest='cmd', required=True)
+    x = sp.add_parser('status')
+    x.add_argument('--archive', default=DEFAULT_ARCHIVE)
+    x.add_argument('--plan', default=DEFAULT_PLAN)
+    x.add_argument('--host', default='ryzen4700')
+    x.set_defaults(fn=cmd_status)
+    x = sp.add_parser('show')
+    x.add_argument('--plan', default=DEFAULT_PLAN)
+    x.set_defaults(fn=cmd_show)
+    x = sp.add_parser('name')
+    x.add_argument('n', type=int, help='номер кластера из таблицы')
+    x.add_argument('folder', help='<CC>_<Место>_<ДД.ММ.ГГГГ>')
+    x.add_argument('--any-date', action='store_true', help='разрешить дату в имени, не совпадающую с датой съёмки')
+    x.add_argument('--plan', default=DEFAULT_PLAN)
+    x.set_defaults(fn=cmd_name)
     x = sp.add_parser('analyze')
-    x.add_argument('--src', required=True)
-    x.add_argument('--archive', required=True)
-    x.add_argument('--plan', default='plan.json')
+    x.add_argument('--src', help='по умолчанию — карта дрона /Volumes/*/DCIM/DJI_001')
+    x.add_argument('--archive', default=DEFAULT_ARCHIVE)
+    x.add_argument('--plan', default=DEFAULT_PLAN)
     x.add_argument('--move', action='store_true', help='перемещать (для разбора корня самого архива), по умолчанию копировать')
     x.add_argument('--no-dedupe', action='store_true')
     x.set_defaults(fn=cmd_analyze)
     x = sp.add_parser('execute')
-    x.add_argument('--plan', default='plan.json')
+    x.add_argument('--plan', default=DEFAULT_PLAN)
+    x.add_argument('--confirm', metavar='КОД', help='код из show (хэш плана)')
     x.set_defaults(fn=cmd_execute)
     x = sp.add_parser('sync')
-    x.add_argument('--archive', required=True)
+    x.add_argument('--archive', default=DEFAULT_ARCHIVE)
     x.add_argument('--host', default='ryzen4700')
     x.add_argument('--remote', default='/mnt/media/DJI')
     x.add_argument('--library', default='3e4a2765-bb9f-45ea-b8d7-134d932f2147')
