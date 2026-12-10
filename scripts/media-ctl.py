@@ -24,6 +24,9 @@ REF = movie:<id> или series:<id> из вывода list.
                                        с --confirm — добавить раздачу
   media-ctl.py downloads               что сейчас качается
 
+  media-ctl.py audio [REF] [--season N] звуковые дорожки: без REF — что в библиотеке без русской (по данным Sonarr/Radarr,
+                                       диск не читается); с REF — дорожки тайтла, для фильма и одного сезона ещё и названия
+                                       дорожек (студия озвучки) через mediainfo
   media-ctl.py lookup НАЗВАНИЕ         найти фильм/сериал в базе (через Seerr, названия по-русски); отмечает, что уже на сервере
   media-ctl.py add № [--season N.. | --all] [--confirm К]
                                        ПЛАН добавления из последнего lookup; с --confirm — заявка в Seerr, тот сам
@@ -3039,6 +3042,162 @@ def cmd_add(args):
     return 0
 
 
+# ---------- звуковые дорожки: где есть русская, где нет ----------
+LANG_RU = {"rus": "русская", "eng": "английская", "jpn": "японская", "ukr": "украинская", "chi": "китайская", "zho": "китайская",
+           "fre": "французская", "fra": "французская", "ger": "немецкая", "deu": "немецкая", "spa": "испанская",
+           "ita": "итальянская", "kor": "корейская", "und": "без пометки языка", "": "без пометки языка"}
+
+
+def file_langs(f):
+    """Языки звуковых дорожек файла по данным Sonarr/Radarr (они читают сам файл при импорте)."""
+    mi = f.get("mediaInfo") or {}
+    raw = [x.strip().lower() for x in (mi.get("audioLanguages") or "").split("/")]
+    langs = [x for x in raw if x]
+    if not langs and mi:
+        langs = ["und"]
+    return langs
+
+
+def lang_text(langs):
+    seen = []
+    for l in langs:
+        t = LANG_RU.get(l, l)
+        if t not in seen:
+            seen.append(t)
+    return ", ".join(seen) or "нет данных"
+
+
+def audio_class(langs):
+    if not langs:
+        return "unknown"
+    if "rus" in langs:
+        return "ru"
+    return "und" if all(l in ("und", "") for l in langs) else "no"
+
+
+def track_lines(path):
+    """Дорожки файла подробно (mediainfo читает заголовок файла): язык, формат, каналы, название."""
+    out = mediainfo(path, "Audio;%Language/String%|%Format%|%Channel(s)%|%Title%\\n")
+    lines = []
+    for n, row in enumerate([r for r in out.splitlines() if r.strip()], 1):
+        lang, fmt, ch, title = (row.split("|") + ["", "", "", ""])[:4]
+        lines.append(f"{n}. {lang or 'язык не помечен'}, {fmt or '?'}" + (f", каналов {ch}" if ch else "") + (f" — «{title}»" if title else ""))
+    subs = mediainfo(path, "Text;%Language/String%|%Title%\\n")
+    s_ = [r.split("|")[0] or "без пометки" for r in subs.splitlines() if r.strip()]
+    if s_:
+        lines.append("субтитры: " + ", ".join(s_))
+    return lines
+
+
+def cmd_audio(args):
+    if args.ref:
+        return audio_title(find_entry(args.ref), args.season)
+    jf = jellyfin_view() or {}
+    no, und, ok_m, ok_s = [], [], 0, 0
+    for m in http("GET", f"{RADARR_URL}/api/v3/movie", arr_key("radarr")) or []:
+        if not m.get("hasFile"):
+            continue
+        langs = file_langs(m.get("movieFile") or {})
+        cls = audio_class(langs)
+        name = f"movie:{m['id']:<4} {m.get('title')} ({m.get('year')})"
+        if cls == "ru":
+            ok_m += 1
+        elif cls == "no":
+            no.append(f"{name} — дорожки: {lang_text(langs)}")
+        else:
+            und.append(f"{name} — {lang_text(langs)}")
+    skey = arr_key("sonarr")
+    for s in http("GET", f"{SONARR_URL}/api/v3/series", skey) or []:
+        name = (jf.get(c2h(s.get("path") or "")) or {}).get("name") or s["title"]
+        per = {}
+        for f in http("GET", f"{SONARR_URL}/api/v3/episodefile?seriesId={s['id']}", skey) or []:
+            per.setdefault(f["seasonNumber"], []).append(file_langs(f))
+        for sn, files in sorted(per.items()):
+            cls = [audio_class(l) for l in files]
+            bad = cls.count("no")
+            unk = cls.count("und") + cls.count("unknown")
+            head = f"series:{s['id']:<3} {name} — сезон {sn}"
+            if bad:
+                other = lang_text([x for l, c in zip(files, cls) if c == "no" for x in l])
+                no.append(f"{head}: без русской {bad} из {len(files)} серий (дорожки: {other})")
+            if unk:
+                und.append(f"{head}: {unk} из {len(files)} серий")
+            if not bad and not unk:
+                ok_s += 1
+    if no:
+        print("БЕЗ РУССКОЙ ДОРОЖКИ")
+        for l in no:
+            print(f"  {l}")
+        print()
+    if und:
+        print("ЯЗЫК ДОРОЖЕК НЕ ПОМЕЧЕН (русская может быть, в файле это не указано)")
+        for l in und:
+            print(f"  {l}")
+        print()
+    print(f"С русской дорожкой: фильмов — {ok_m}, сезонов сериалов — {ok_s}.")
+    if no:
+        print("Подробно по тайтлу: audio <ссылка>. Искать русскую версию: search <ссылка> (скилл media-find).")
+    elif not und:
+        print("Вся библиотека с русской дорожкой.")
+    return 0
+
+
+def audio_title(e, season):
+    name = search_names(e)[0]
+    print(f"{e['ref']}  {name} ({e['year']})")
+    if e["kind"] == "movie":
+        mf = (http("GET", f"{RADARR_URL}/api/v3/movie/{e['id']}", arr_key("radarr")) or {}).get("movieFile")
+        if not mf:
+            print("   файла нет — проверять нечего. Почему не скачан: doctor " + e["ref"])
+            return 0
+        langs = file_langs(mf)
+        print(f"   файл: {mf.get('relativePath')} ({gb(mf.get('size') or 0)})")
+        for l in track_lines(c2h(mf["path"])) or [f"дорожки (по данным Radarr): {lang_text(langs)}"]:
+            print(f"      {l}")
+        cls = audio_class(langs)
+        print()
+        print("ВЫВОД: " + {"ru": "русская дорожка есть.",
+                           "no": f"русской дорожки нет. Искать русскую версию: search {e['ref']}",
+                           "und": "язык дорожек в файле не помечен — русская может быть; проверить можно только на слух.",
+                           "unknown": "данных о дорожках нет."}[cls])
+        return 0
+    files = http("GET", f"{SONARR_URL}/api/v3/episodefile?seriesId={e['id']}", arr_key("sonarr")) or []
+    eps = {x["episodeFileId"]: x for x in http("GET", f"{SONARR_URL}/api/v3/episode?seriesId={e['id']}", arr_key("sonarr")) or []
+           if x.get("episodeFileId")}
+    if season is not None:
+        files = [f for f in files if f["seasonNumber"] == season]
+    if not files:
+        print("   файлов нет — проверять нечего." + (f" (сезон {season})" if season is not None else ""))
+        return 0
+    per = {}
+    for f in files:
+        per.setdefault(f["seasonNumber"], []).append(f)
+    bad_seasons = []
+    for sn, fs in sorted(per.items()):
+        fs.sort(key=lambda f: (eps.get(f["id"]) or {}).get("episodeNumber", 0))
+        cls = [audio_class(file_langs(f)) for f in fs]
+        kinds = sorted({lang_text(file_langs(f)) for f in fs})
+        print(f"   сезон {sn}: {len(fs)} серий; с русской — {cls.count('ru')}, без русской — {cls.count('no')}"
+              + (f", без пометки языка — {cls.count('und') + cls.count('unknown')}" if cls.count("und") + cls.count("unknown") else ""))
+        print(f"      наборы дорожек: {'; '.join(kinds)}")
+        nums = [(eps.get(f["id"]) or {}).get("episodeNumber") for f, c in zip(fs, cls) if c == "no"]
+        if nums:
+            bad_seasons.append(sn)
+            print(f"      без русской: серии {ranges(n for n in nums if n)}")
+        if season is not None or len(per) == 1:
+            print(f"      дорожки первой серии ({os.path.basename(fs[0]['path'])[:70]}):")
+            for l in track_lines(c2h(fs[0]["path"])):
+                print(f"         {l}")
+    print()
+    if bad_seasons:
+        print("ВЫВОД: без русской дорожки — сезон(ы) " + ", ".join(map(str, bad_seasons)) +
+              f". Искать русскую версию: search {e['ref']} --season {bad_seasons[0]}")
+    else:
+        print("ВЫВОД: во всех проверенных сериях русская дорожка есть (или язык не помечен)."
+              + ("" if season is not None or len(per) == 1 else f" Кто озвучивал — audio {e['ref']} --season <N>."))
+    return 0
+
+
 def main():
     try:
         import signal
@@ -3071,6 +3230,9 @@ def main():
     p.add_argument("n", type=int, help="номер раздачи из таблицы search")
     p.add_argument("--confirm", metavar="КОД", help="код из плана закачки")
     sub.add_parser("downloads", help="что сейчас качается")
+    p = sub.add_parser("audio", help="звуковые дорожки: что в библиотеке без русской; с REF — дорожки тайтла")
+    p.add_argument("ref", nargs="?", help="movie:<id> или series:<id>; без него — вся библиотека")
+    p.add_argument("--season", type=int, metavar="N", help="для сериала: только этот сезон, с названиями дорожек")
     p = sub.add_parser("lookup", help="найти фильм или сериал по названию, чтобы добавить на сервер")
     p.add_argument("query", nargs="*", help="название, по-русски или в оригинале")
     p = sub.add_parser("add", help="план добавления тайтла из последнего lookup; с --confirm — добавить")
@@ -3103,6 +3265,8 @@ def main():
             return cmd_news(args)
         if args.cmd == "doctor":
             return cmd_doctor(args)
+        if args.cmd == "audio":
+            return cmd_audio(args)
         if args.cmd == "lookup":
             return cmd_lookup(args)
         if args.cmd == "add":
