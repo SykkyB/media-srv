@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""home-ctl — сводка по домашней инфраструктуре. Только читает, ничего не меняет.
+
+  home-ctl status     всё ли работает: сервер ryzen, роутер flint2, диски, контейнеры, watchdog, доступ снаружи
+  home-ctl backups    когда прошёл каждый бэкап и не устарел ли он
+
+Запускается на Mac. По одному ssh-заходу на ryzen и на flint2 снимает показания (скрипты-пробы ниже),
+всё остальное — сравнение с порогами здесь. Что именно и почему проверяется — HOME-INFRA.md, разделы 2 и 3.
+"""
+import datetime as dt
+import re
+import subprocess
+import sys
+
+TZ_NAME = "Asia/Tbilisi"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+DISK_ERR = "I/O error|medium error|reset (high|super)-speed USB|USB disconnect|EXT4-fs error|Buffer I/O"
+CLAUDE = "Это задача для Claude."
+
+# Пробы печатают строки «ключ|значение|…». На flint2 busybox: нет stat, bash, pgrep -x.
+RYZEN_PROBE = r'''
+echo "now|$(date +%s)"
+echo "uptime|$(cut -d' ' -f1 /proc/uptime)"
+echo "load|$(cut -d' ' -f1-3 /proc/loadavg)"
+df -P / /mnt/media /srv/timemachine 2>/dev/null | awk 'NR>1{print "df|"$6"|"$5"|"$4}'
+awk '/MemAvailable/{print "memavail|"$2}/MemTotal/{print "memtotal|"$2}' /proc/meminfo
+docker ps -a --format 'ct|{{.Names}}|{{.State}}|{{.Status}}' 2>/dev/null || echo "docker|fail"
+for f in "$HOME"/watchdog/state/*; do
+  case "$f" in
+    *.alerted) echo "wda|$(basename "$f" .alerted)|$(head -c 8 "$f" | tr -d '\n')";;
+    *) echo "wdc|$(basename "$f")|$(head -c 8 "$f" | tr -d '\n')|$(stat -c %Y "$f")";;
+  esac
+done
+for f in /var/tmp/media-srv-watchdog/*.state; do
+  [ -e "$f" ] && echo "mwd|$(basename "$f" .state)|$(head -c 12 "$f" | tr -d '\n ')|$(stat -c %Y "$f")"
+done
+for m in /mnt/media /srv/timemachine; do mountpoint -q "$m" && echo "mnt|$m|yes" || echo "mnt|$m|no"; done
+for u in docker caddy smbd backup.automount; do echo "unit|$u|$(systemctl is-active "$u" 2>/dev/null)"; done
+echo "kerr|$(journalctl -k --since -24h --no-pager 2>/dev/null | grep -ciE '__DISK_ERR__')"
+IP=$(curl -s -m 8 -H 'accept: application/dns-json' 'https://cloudflare-dns.com/dns-query?name=immich.sys-lab.xyz&type=A' | grep -oE '"data":"[0-9.]+"' | head -n1 | grep -oE '[0-9.]+')
+echo "dns|$IP"
+if [ -n "$IP" ]; then
+  echo "ext|Immich|$(curl -s -m 12 -o /dev/null -w '%{http_code}' --resolve immich.sys-lab.xyz:8443:$IP https://immich.sys-lab.xyz:8443/api/server/ping)"
+  echo "ext|Jellyfin|$(curl -s -m 12 -o /dev/null -w '%{http_code}' --resolve jellyfin.media.sys-lab.xyz:8443:$IP https://jellyfin.media.sys-lab.xyz:8443/health)"
+  echo "cert|$(echo | timeout 10 openssl s_client -connect $IP:8443 -servername immich.sys-lab.xyz 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)"
+fi
+echo "rsnap|$(grep -E 'rsnapshot daily: completed' /var/log/rsnapshot.log 2>/dev/null | tail -n 1)"
+echo "rsnaperr|$(grep -E 'ERROR' /var/log/rsnapshot.log 2>/dev/null | tail -n 1 | cut -c1-200)"
+echo "tm|$(find /srv/timemachine/mac/*.sparsebundle -maxdepth 1 -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1 | cut -d. -f1)"
+echo "tmpause|$([ -e /etc/timemachine-paused ] && echo yes || echo no)"
+'''.replace("__DISK_ERR__", DISK_ERR)
+
+FLINT_PROBE = r'''
+echo "now|$(date +%s)"
+echo "uptime|$(cut -d' ' -f1 /proc/uptime)"
+echo "load|$(cut -d' ' -f1-3 /proc/loadavg)"
+echo "wan|$(ifstatus wan 2>/dev/null | jsonfilter -e '@.up')|$(ifstatus wan 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address')"
+ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 && echo "inet|ok" || echo "inet|fail"
+grep -q ' /mnt/sda1 ' /proc/mounts && echo "mnt|/mnt/sda1|yes" || echo "mnt|/mnt/sda1|no"
+df -P /mnt/sda1 / 2>/dev/null | awk 'NR>1{print "df|"$6"|"$5"|"$4}'
+for f in /mnt/sda1/watchdog/state/*; do
+  case "$f" in
+    *.alerted) echo "wda|$(basename "$f" .alerted)|$(head -c 8 "$f" | tr -d '\n')";;
+    *) echo "wdc|$(basename "$f")|$(head -c 8 "$f" | tr -d '\n')|$(date -r "$f" +%s)";;
+  esac
+done
+for f in /tmp/disk-watchdog-state/*; do [ -e "$f" ] && echo "dwd|$(basename "$f")|$(head -c 8 "$f" | tr -d '\n')"; done
+L=$(netstat -tln 2>/dev/null)
+for p in 9443 53 3000 445; do echo "$L" | grep -q ":$p " && echo "port|$p|yes" || echo "port|$p|no"; done
+B=/mnt/sda1
+echo "sysb|$(tail -n 1 $B/system-backup/system-backup.log 2>/dev/null | cut -c1-80)"
+echo "sysberr|$(tail -n 40 $B/system-backup/system-backup.log 2>/dev/null | grep -iE 'error|fail' | tail -n 1 | cut -c1-160)"
+f=$(ls -t $B/system-backup/snapshots 2>/dev/null | head -n 1); [ -n "$f" ] && echo "syssnap|$(date -r $B/system-backup/snapshots/$f +%s)|$(ls $B/system-backup/snapshots | wc -l)"
+echo "xrayb|$(tail -n 1 $B/xray-backup/xray-panel-backup.log 2>/dev/null | cut -c1-80)"
+for d in $B/immich-backup/daily.* $B/immich-backup/weekly.* $B/immich-backup/monthly.*; do [ -d "$d" ] && echo "imm|$(basename $d)|$(date -r $d +%s)"; done
+R=$B/immich-backup/restic-media-srv/snapshots
+f=$(ls -t $R 2>/dev/null | head -n 1); [ -n "$f" ] && echo "restic|$(date -r $R/$f +%s)|$(ls $R | wc -l)"
+f=$(ls -t $B/butler-audit 2>/dev/null | head -n 1); [ -n "$f" ] && echo "butler|$(date -r $B/butler-audit/$f +%s)|$f"
+f=$(ls -t $B/butler-secrets 2>/dev/null | head -n 1); [ -n "$f" ] && echo "butlersec|$(date -r $B/butler-secrets/$f +%s)|$f"
+f=$(ls -t $B/domovoy-backup 2>/dev/null | head -n 1); [ -n "$f" ] && echo "domovoy|$(date -r $B/domovoy-backup/$f +%s)|$f"
+'''
+
+
+def probe(host, script, shell):
+    """-> ({ключ: [[поля], …]}, ошибка|None). ryzen при сбое прямого захода пробуем через роутер."""
+    tries = [[]] + ([["-J", "flint2"]] if host == "ryzen4700" else [])
+    err = "нет ответа"
+    for extra in tries:
+        try:
+            p = subprocess.run(SSH + extra + [host, shell], input=script, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            err = "не ответил за 90 секунд"
+            continue
+        if p.returncode == 255:
+            err = (p.stderr.strip().splitlines() or ["ssh не подключился"])[-1][:120]
+            continue
+        data = {}
+        for line in p.stdout.splitlines():
+            parts = line.split("|")
+            if len(parts) >= 2:
+                data.setdefault(parts[0], []).append(parts[1:])
+        return data, None
+    return {}, err
+
+
+def one(d, key, idx=0, default=""):
+    v = d.get(key)
+    return v[0][idx] if v and len(v[0]) > idx else default
+
+
+def gb_kb(kb):
+    return f"{int(kb) / 2**20:.0f} ГБ"
+
+
+def days(sec):
+    return f"{float(sec) / 86400:.0f} дн."
+
+
+def local(ts):
+    d = dt.datetime.fromtimestamp(int(ts), dt.timezone.utc)
+    try:
+        import zoneinfo
+        d = d.astimezone(zoneinfo.ZoneInfo(TZ_NAME))
+    except Exception:  # noqa: BLE001
+        d = d.astimezone()
+    return d.strftime("%d.%m %H:%M")
+
+
+def ago(now, ts):
+    h = (int(now) - int(ts)) / 3600
+    return f"{h:.0f} ч назад" if h < 48 else f"{h / 24:.0f} дн. назад"
+
+
+class Report:
+    def __init__(self):
+        self.problems, self.notes, self.ok = [], [], []
+
+    def problem(self, text, todo=CLAUDE):
+        self.problems.append((text, todo))
+
+    def note(self, text):
+        self.notes.append(text)
+
+    def good(self, text):
+        self.ok.append(text)
+
+    def show(self, title, footer):
+        now = dt.datetime.now(dt.timezone.utc)
+        print(f"{title}  ({local(now.timestamp())})\n")
+        for p, todo in self.problems:
+            print(f"ПРОБЛЕМА   {p}\n           → {todo}")
+        for n in self.notes:
+            print(f"ЗАМЕЧАНИЕ  {n}")
+        for o in self.ok:
+            print(f"ОК         {o}")
+        print()
+        if self.problems:
+            print(f"Итог: проблем — {len(self.problems)}, замечаний — {len(self.notes)}. Сам ничего не перезапускай и не чини.")
+        elif self.notes:
+            print(f"Итог: серьёзных проблем нет, замечаний — {len(self.notes)}.")
+        else:
+            print("Итог: всё в порядке.")
+        for f in footer:
+            print(f)
+        return 0
+
+
+def disk_lines(rep, host, d, names):
+    for mount, pct, avail in d.get("df", []):
+        p = int(pct.rstrip("%") or 0)
+        text = f"{host}: {names.get(mount, mount)} — занято {p}%, свободно {gb_kb(avail)}"
+        if p >= 93:
+            rep.problem(text + " — место почти кончилось")
+        elif p >= 85:
+            rep.note(text + " — место заканчивается")
+        else:
+            rep.good(text)
+
+
+def watchdog_lines(rep, host, d, now, label):
+    down = [n for n, v in d.get("wda", []) if v.strip() != "UP"]
+    failing = [n for n, v, *_ in d.get("wdc", []) if v.strip().isdigit() and int(v) > 0 and n not in down]
+    stale = [n for n, _v, ts in d.get("wdc", []) if ts.isdigit() and int(now) - int(ts) > 600]
+    if down:
+        rep.problem(f"{label}: сейчас в состоянии DOWN — {', '.join(sorted(down))}")
+    if failing:
+        rep.note(f"{label}: проверки начали падать (алерт ещё не ушёл) — {', '.join(sorted(failing))}")
+    if d.get("wdc") and len(stale) == len(d["wdc"]):
+        rep.problem(f"{label}: сам watchdog не работает — показания не обновлялись больше 10 минут")
+    elif d.get("wdc") and not down and not failing:
+        rep.good(f"{label}: все проверки зелёные ({len(d['wdc'])} шт.)")
+
+
+def cmd_status():
+    rep = Report()
+    fl, fl_err = probe("flint2", FLINT_PROBE, "sh -s")
+    ry, ry_err = probe("ryzen4700", RYZEN_PROBE, "bash -s")
+
+    # роутер
+    if fl_err:
+        rep.problem(f"роутер flint2 недоступен по ssh ({fl_err})",
+                    "если интернет дома при этом работает — проблема только с доступом с этого Mac; иначе " + CLAUDE)
+    else:
+        now = one(fl, "now", default="0")
+        rep.good(f"роутер flint2: работает {days(one(fl, 'uptime', default='0'))}, нагрузка {one(fl, 'load')}")
+        up, addr = one(fl, "wan"), one(fl, "wan", 1)
+        if up != "true" or one(fl, "inet") != "ok":
+            rep.problem(f"интернет на роутере: WAN {'поднят' if up == 'true' else 'НЕ поднят'}, "
+                        f"пинг наружу {'проходит' if one(fl, 'inet') == 'ok' else 'НЕ проходит'}")
+        else:
+            rep.good(f"интернет: WAN поднят, внешний адрес {addr}, пинг наружу проходит")
+        if one(fl, "mnt", 1) != "yes":
+            rep.problem("USB-диск роутера (/mnt/sda1) не смонтирован — на нём бэкапы и сетевые шары")
+        disk_lines(rep, "flint2", fl, {"/mnt/sda1": "USB-диск с бэкапами", "/": "внутренняя память"})
+        names = {"9443": "VPN (xray)", "53": "DNS", "3000": "AdGuard Home", "445": "сетевые шары (Samba)"}
+        dead = [names[p] for p, v in fl.get("port", []) if v != "yes"]
+        if dead:
+            rep.problem("на роутере не слушают порты: " + ", ".join(dead))
+        else:
+            rep.good("на роутере работают: " + ", ".join(names.values()))
+        watchdog_lines(rep, "flint2", fl, now, "watchdog роутера (следит за ryzen)")
+        dfail = [n for n, v in fl.get("dwd", []) if v.strip().isdigit() and int(v) > 0]
+        if dfail:
+            rep.problem("сторож диска на роутере видит сбой: " + ", ".join(dfail))
+
+    # сервер
+    if ry_err:
+        rep.problem(f"сервер ryzen недоступен по ssh ({ry_err}) — проверить Immich, Jellyfin и бэкапы нельзя",
+                    "посмотри выше строку watchdog роутера: если он тоже видит ryzen упавшим — сервер лежит. " + CLAUDE)
+    else:
+        now = one(ry, "now", default="0")
+        mem = f", свободной памяти {int(one(ry, 'memavail', default='0')) / 2**20:.0f} ГБ" if one(ry, "memavail") else ""
+        rep.good(f"сервер ryzen: работает {days(one(ry, 'uptime', default='0'))}, нагрузка {one(ry, 'load')}{mem}")
+        disk_lines(rep, "ryzen", ry, {"/": "системный диск", "/mnt/media": "диск с фильмами", "/srv/timemachine": "диск Time Machine"})
+        for m, v in ry.get("mnt", []):
+            if v != "yes":
+                rep.problem(f"на ryzen не смонтирован {m}" + (" — библиотека фильмов недоступна" if m == "/mnt/media" else " — бэкапы Mac не пойдут"))
+        if ry.get("docker"):
+            rep.problem("docker на ryzen не отвечает — все сервисы лежат")
+        bad = [f"{n} ({s[1] if len(s) > 1 else s[0]})" for n, *s in ry.get("ct", []) if s and (s[0] != "running" or "unhealthy" in (s[1] if len(s) > 1 else ""))]
+        if bad:
+            rep.problem("не работают контейнеры: " + ", ".join(bad),
+                        "если сейчас около 03:00 — это ночной бэкап медиастека, вернётся через минуту; иначе " + CLAUDE)
+        elif ry.get("ct"):
+            rep.good(f"контейнеры на ryzen: все {len(ry['ct'])} работают")
+        units = {"docker": "docker", "caddy": "веб-прокси (Caddy)", "smbd": "шара Time Machine", "backup.automount": "подключение диска бэкапов"}
+        dead = [units[u] for u, v in ry.get("unit", []) if v != "active"]
+        if dead:
+            rep.problem("на ryzen не активны службы: " + ", ".join(dead))
+        watchdog_lines(rep, "ryzen", ry, now, "watchdog сервера (Immich, бэкапы, диски)")
+        # файлы состояния старше 10 минут — остатки от давно убранных проверок, не показания
+        mdown = [n for n, v, *ts in ry.get("mwd", []) if v != "ok" and ts and ts[0].isdigit() and int(now) - int(ts[0]) < 600]
+        if mdown:
+            rep.note("watchdog медиастека считает упавшими: " + ", ".join(sorted(mdown)) + " — подробности: media-ctl doctor")
+        kerr = one(ry, "kerr", default="0")
+        if kerr.isdigit() and int(kerr) > 0:
+            rep.note(f"в журнале ядра ryzen за сутки {kerr} записей об ошибках диска/USB — для Claude")
+
+        # доступ снаружи: DNS → внешний адрес → проброс порта на роутере → Caddy → сервис
+        dns = one(ry, "dns")
+        wan = one(fl, "wan", 1) if not fl_err else ""
+        if not dns:
+            rep.note("не удалось узнать адрес immich.sys-lab.xyz в интернете — путь снаружи не проверен")
+        else:
+            if wan and dns != wan:
+                rep.problem(f"адрес домена ({dns}) не совпадает с внешним адресом роутера ({wan}) — снаружи Immich и Jellyfin не откроются",
+                            "провайдер сменил адрес, запись в DNS нужно обновить. " + CLAUDE)
+            ext_bad = [n for n, code in ry.get("ext", []) if code != "200"]
+            if ext_bad:
+                rep.problem("по внешнему адресу не отвечают: " + ", ".join(ext_bad) + " (путь: проброс порта 8443 на роутере → Caddy → сервис)")
+            elif ry.get("ext"):
+                rep.good("по внешнему адресу открываются: " + ", ".join(n for n, _c in ry["ext"]))
+            cert = one(ry, "cert")
+            if cert:
+                try:
+                    end = dt.datetime.strptime(cert, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+                    left = (end - dt.datetime.now(dt.timezone.utc)).days
+                    if left < 10:
+                        rep.problem(f"сертификат HTTPS истекает через {left} дн. — автопродление не сработало")
+                    else:
+                        rep.good(f"сертификат HTTPS действует ещё {left} дн.")
+                except ValueError:
+                    pass
+    return rep.show("СОСТОЯНИЕ ДОМА", ["Медиасервер подробно: media-ctl doctor. Бэкапы: home-ctl backups."])
+
+
+def fresh(rep, name, now, ts, max_h, extra="", stale_note=False):
+    """Строка про один бэкап: свежий — ОК, старше порога — проблема (или замечание)."""
+    if not ts or not str(ts).isdigit():
+        rep.problem(f"{name}: не нашёл ни одной копии")
+        return
+    age_h = (int(now) - int(ts)) / 3600
+    text = f"{name}: последний {local(ts)}, {ago(now, ts)}{extra}"
+    if age_h <= max_h:
+        rep.good(text)
+    elif stale_note:
+        rep.note(text + f" — давнее обычного (порог {max_h / 24:.0f} дн.)")
+    else:
+        rep.problem(text + f" — должен быть не старше {max_h:.0f} ч" if max_h < 72 else text + f" — должен быть не старше {max_h / 24:.0f} дн.")
+
+
+def log_time(line, utc):
+    """Время из строки лога вида «2026-12-10 04:30:01 …» или «[2026-12-10T05:03:27] …» -> epoch."""
+    m = re.search(r"(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)", line or "")
+    if not m:
+        return None
+    d = dt.datetime(*map(int, m.groups()))
+    if utc:
+        return int(d.replace(tzinfo=dt.timezone.utc).timestamp())
+    try:
+        import zoneinfo
+        return int(d.replace(tzinfo=zoneinfo.ZoneInfo(TZ_NAME)).timestamp())
+    except Exception:  # noqa: BLE001
+        return int(d.timestamp())
+
+
+def cmd_backups():
+    rep = Report()
+    fl, fl_err = probe("flint2", FLINT_PROBE, "sh -s")
+    ry, ry_err = probe("ryzen4700", RYZEN_PROBE, "bash -s")
+    if fl_err:
+        rep.problem(f"роутер flint2 недоступен ({fl_err}) — большинство бэкапов лежит на его USB-диске, проверить их нельзя")
+    else:
+        now = one(fl, "now", default="0")
+        if one(fl, "mnt", 1) != "yes":
+            rep.problem("USB-диск роутера с бэкапами не смонтирован — бэкапы сейчас не пишутся")
+        # настройки роутера и сервера (лог в местном времени роутера)
+        line = one(fl, "sysb")
+        extra = ""
+        snap = fl.get("syssnap")
+        if snap:
+            extra = f"; архивов {snap[0][1].strip()}, свежий от {local(snap[0][0])}"
+        if "no changes" in line:
+            extra += " (в последний раз изменений не было — новый архив не нужен)"
+        fresh(rep, "настройки роутера и сервера (ежедневно)", now, log_time(line, utc=False), 30, extra)
+        if one(fl, "sysberr"):
+            rep.note("в журнале бэкапа настроек есть ошибка: " + one(fl, "sysberr"))
+        if one(fl, "xrayb"):
+            fresh(rep, "настройки VPN-панели (ежедневно)", now, log_time(one(fl, "xrayb"), utc=False), 30)
+        # фото
+        imm = {n: ts for n, ts in fl.get("imm", [])}
+        counts = "; копий: " + ", ".join(f"{sum(1 for n in imm if n.startswith(k))} {w}" for k, w in
+                                         (("daily", "дневных"), ("weekly", "недельных"), ("monthly", "месячных")))
+        fresh(rep, "фотографии Immich — копия на диске роутера (ежедневно)", now, imm.get("daily.0"), 30, counts)
+        r = fl.get("restic")
+        fresh(rep, "настройки медиасервера (ежедневно)", now, r[0][0] if r else None, 30, f"; снимков {r[0][1].strip()}" if r else "")
+        b = fl.get("butler")
+        fresh(rep, "журнал бота butler (ежедневно)", now, b[0][0] if b else None, 30)
+        b = fl.get("butlersec")
+        if b:
+            fresh(rep, "секреты бота butler (еженедельно)", now, b[0][0], 8 * 24)
+        b = fl.get("domovoy")
+        fresh(rep, "бот domovoy и книга рецептов (еженедельно)", now, b[0][0] if b else None, 8 * 24)
+        for mount, pct, avail in fl.get("df", []):
+            if mount == "/mnt/sda1":
+                (rep.note if int(pct.rstrip("%")) >= 85 else rep.good)(f"диск с бэкапами: занято {pct}, свободно {gb_kb(avail)}")
+    if ry_err:
+        rep.problem(f"сервер ryzen недоступен ({ry_err}) — бэкап фотографий и Time Machine проверить нельзя")
+    else:
+        now = one(ry, "now", default="0")
+        ts = log_time(one(ry, "rsnap"), utc=True)
+        warn = " (с предупреждениями — это штатно)" if "warnings" in one(ry, "rsnap") else ""
+        fresh(rep, "фотографии Immich — последний успешный прогон на сервере", now, ts, 30, warn)
+        err = one(ry, "rsnaperr")
+        et = log_time(err, utc=True)
+        if err and et and ts and et > ts:
+            rep.problem("после последнего успешного бэкапа фотографий в журнале есть ошибка: " + err[:160])
+        tm = one(ry, "tm")
+        paused = one(ry, "tmpause") == "yes"
+        fresh(rep, "Time Machine этого Mac (вручную)", now, tm, 7 * 24,
+              " (режим ручной: бэкап идёт, только когда его запускают)" + (" — контроль свежести на паузе" if paused else ""), stale_note=True)
+    return rep.show("БЭКАПЫ", [
+        "Не проверено этой командой: копии в облаке (R2), бэкапы дорожных роутеров Beryl и сохранность самих архивов —",
+        "только то, что они создаются вовремя. Общее состояние: home-ctl status."])
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "backups":
+        return cmd_backups()
+    print("Использование: home-ctl status | home-ctl backups")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
