@@ -24,6 +24,8 @@ REF = movie:<id> или series:<id> из вывода list.
                                        с --confirm — добавить раздачу
   media-ctl.py downloads               что сейчас качается
 
+  media-ctl.py doctor [REF]            проверка стека (диск, контейнеры, сервисы, трекеры, qBittorrent, очереди);
+                                       с REF — почему этот тайтл не качается: отслеживание, выход, очередь, история, вывод
   media-ctl.py news [REF] [--season N]  что нового: вышедшие и не скачанные серии, даты следующих, новые сезоны;
                                        с REF — ещё и какие русские раздачи на трекерах покрывают недостающие серии
 
@@ -1760,6 +1762,15 @@ def cmd_search(args):
         print(f"{n:>2}  {c['ru']:<5} {c['seeders']:>5}  {gb(c['size']):>8}  {c['q']:<6}  {c['indexer'][:14]:<14}  {t}")
     save_search(e, args.season, cands)
     print()
+    why = {}
+    for c in cands:
+        if c["ru"] in ("да", "вер.") and c["rejections"]:
+            r = re.sub(r"\s*\(.*$", "", c["rejections"][0])[:90]
+            why[r] = why.get(r, 0) + 1
+    if why:
+        app = "Radarr" if e["kind"] == "movie" else "Sonarr"
+        top = sorted(why.items(), key=lambda kv: -kv[1])[:3]
+        print(f"Почему {app} не берёт русские раздачи сам: " + "; ".join(f"«{r}» — {n} шт." for r, n in top))
     if total > len(cands):
         print(f"Показаны лучшие {len(cands)} из {total}.")
     print("Колонка «рус»: да — в названии указана озвучка; вер. — русский трекер, но озвучка в названии не названа "
@@ -2459,6 +2470,347 @@ def news_all():
     return 0
 
 
+# ---------- диагностика: всё ли работает и почему тайтл не качается ----------
+STACK = ("jellyfin", "sonarr", "radarr", "prowlarr", "bazarr", "qbittorrent", "seerr", "flaresolverr",
+         "searcharr", "janitorr", "homepage")
+DEAD_HOURS = 3            # столько часов без сидов и без движения — раздача считается мёртвой
+LOG_NOISE = re.compile(r"(?i)(CheckHealth|ApplicationCheckUpdate|ApplicationUpdate|ServerSideNotification|\[52[0-9]:52[0-9]\]|services\.(sonarr|radarr)\.|servarr\.com)")
+DISK_ERR = "I/O error|medium error|reset (high|super)-speed USB|USB disconnect|EXT4-fs error|Buffer I/O"
+
+
+def doctor_all():
+    ok, notes, problems = [], [], []
+    now = dt.datetime.now(dt.timezone.utc)
+
+    # диск
+    mounted = os.path.ismount(MEDIA_HOST)
+    if not mounted:
+        problems.append((f"диск {MEDIA_HOST} НЕ смонтирован — библиотека недоступна, Jellyfin покажет пустоту или ошибку",
+                         "ничего не запускай (ни закачки, ни импорт, ни удаление). Это задача для Claude."))
+    else:
+        opts = ""
+        try:
+            for line in open("/proc/mounts"):
+                f = line.split()
+                if f[1] == MEDIA_HOST:
+                    opts = f[3]
+        except OSError:
+            pass
+        du = shutil.disk_usage(MEDIA_HOST)
+        pct = 100 * du.used / du.total
+        text = f"диск {MEDIA_HOST}: свободно {gb(du.free)} из {gb(du.total)} (занято {pct:.0f}%)"
+        if "ro" in opts.split(","):
+            problems.append((f"диск {MEDIA_HOST} смонтирован только для чтения (обычно после ошибок диска)", "Это задача для Claude."))
+        elif pct >= 92 or du.free < MIN_FREE_AFTER:
+            problems.append((text + " — места почти нет, закачки будут останавливаться",
+                             "предложи хозяину удалить досмотренное (скилл media-delete)."))
+        elif pct >= 85:
+            notes.append(text + " — место заканчивается")
+        else:
+            ok.append(text)
+    try:
+        j = subprocess.run(["journalctl", "-k", "--since", "-24h", "--no-pager"], capture_output=True, text=True, timeout=30).stdout
+        bad = [l for l in j.splitlines() if re.search(DISK_ERR, l)]
+        if bad:
+            notes.append(f"в журнале ядра за сутки {len(bad)} записей об ошибках диска/USB (последняя: {bad[-1][:110]}) — покажи хозяину, это для Claude")
+        else:
+            ok.append("ошибок диска и USB в журнале ядра за сутки нет")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    # контейнеры
+    try:
+        out = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}|{{.State}}|{{.Status}}"],
+                             capture_output=True, text=True, timeout=30).stdout
+        seen = {l.split("|")[0]: l.split("|")[1:] for l in out.splitlines() if "|" in l}
+        down, fresh = [], []
+        for name in STACK:
+            st = seen.get(name)
+            if not st:
+                down.append(f"{name} (контейнера нет)")
+            elif st[0] != "running" or "unhealthy" in st[1]:
+                down.append(f"{name} ({st[1]})")
+            elif re.search(r"Up (\d+ seconds|About a minute|[1-9] minutes?)\b", st[1]) or "starting" in st[1]:
+                fresh.append(name)
+        if down:
+            problems.append(("не работают контейнеры: " + ", ".join(down),
+                             "если сейчас около 03:00 — это ночной бэкап, стек вернётся через минуту; иначе это задача для Claude."))
+        else:
+            ok.append(f"контейнеры медиастека: {len(STACK)} из {len(STACK)} работают")
+        if fresh:
+            notes.append("недавно перезапущены (меньше 10 минут назад): " + ", ".join(fresh) + " — сервисы могут ещё прогреваться")
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        problems.append((f"не удалось спросить docker ({ex})", "Это задача для Claude."))
+
+    # сервисы и их собственные проверки
+    alive = []
+    for app, url, ver in (("sonarr", SONARR_URL, "v3"), ("radarr", RADARR_URL, "v3"), ("prowlarr", PROWLARR_URL, "v1")):
+        try:
+            key = arr_key(app)
+            for h in http("GET", f"{url}/api/{ver}/health", key, timeout=20) or []:
+                if h.get("source") == "UpdateCheck":
+                    continue
+                msg = f"{app.capitalize()} сообщает: {h.get('message')}"
+                (problems if h.get("type") == "error" else notes).append((msg, "Это задача для Claude.") if h.get("type") == "error" else msg)
+            alive.append(app.capitalize())
+        except Exception as ex:  # noqa: BLE001
+            problems.append((f"{app.capitalize()} не отвечает ({ex})", "Это задача для Claude."))
+    for name, url in (("Jellyfin", f"{JELLYFIN_URL}/System/Info/Public"), ("Seerr", f"{SEERR_URL}/api/v1/status/appdata"),
+                      ("FlareSolverr", FLARE_URL.replace("/v1", "/health"))):
+        try:
+            http("GET", url, {}, timeout=15)
+            alive.append(name)
+        except Exception as ex:  # noqa: BLE001
+            problems.append((f"{name} не отвечает ({ex})", "Это задача для Claude."))
+    if alive:
+        ok.append("отвечают: " + ", ".join(alive))
+
+    # трекеры
+    try:
+        pk = arr_key("prowlarr")
+        idx = {i["id"]: i for i in http("GET", f"{PROWLARR_URL}/api/v1/indexer", pk, timeout=20) or []}
+        blocked = []
+        for s_ in http("GET", f"{PROWLARR_URL}/api/v1/indexerstatus", pk, timeout=20) or []:
+            till = parse_utc(s_.get("disabledTill"))
+            if till and till > now:
+                blocked.append(f"{(idx.get(s_.get('indexerId')) or {}).get('name', s_.get('indexerId'))} (до {local_time(till)})")
+        off = [i["name"] for i in idx.values() if not i.get("enable")]
+        if blocked:
+            notes.append("трекеры временно отключены из-за ошибок: " + ", ".join(blocked) +
+                         " — поиск идёт без них; обычно проходит само, если держится сутки — для Claude")
+        else:
+            ok.append(f"трекеры: включено {len(idx) - len(off)}, отключённых из-за ошибок нет")
+        if off:
+            notes.append("трекеры выключены вручную: " + ", ".join(off))
+    except Exception as ex:  # noqa: BLE001
+        notes.append(f"состояние трекеров узнать не удалось ({ex})")
+
+    # qBittorrent
+    try:
+        tr = qb("transfer/info") or {}
+        torrents = qb("torrents/info") or []
+        if tr.get("connection_status") == "disconnected":
+            problems.append(("qBittorrent не в сети (connection_status=disconnected) — ничего не качается и не раздаётся",
+                             "Это задача для Claude."))
+        inc = [t for t in torrents if t.get("progress", 0) < 1]
+        ok.append(f"qBittorrent: в сети, раздач {len(torrents)}, из них качается {len(inc)}"
+                  + (f" ({tr.get('dl_info_speed', 0) / 2**20:.1f} МБ/с)" if inc else ""))
+        for t in torrents:
+            name = f"{t['hash'][:8]} «{t['name'][:60]}»"
+            if t["state"] in ("error", "missingFiles"):
+                problems.append((f"раздача {name} в состоянии {t['state']}",
+                                 "файлы раздачи пропали или диск отдал ошибку. Это задача для Claude."))
+            elif t.get("progress", 0) < 1 and t["state"] in ("stoppedDL", "pausedDL"):
+                notes.append(f"раздача {name} остановлена недокачанной ({t['progress'] * 100:.0f}%)")
+            elif t.get("progress", 0) < 1 and t["state"] in ("stalledDL", "metaDL"):
+                idle_h = (time.time() - max(t.get("last_activity") or 0, t.get("added_on") or 0)) / 3600
+                if t.get("num_seeds", 0) == 0 and idle_h >= DEAD_HOURS:
+                    problems.append((f"раздача {name} не качается: {t['progress'] * 100:.0f}%, сидов нет уже {idle_h:.0f} ч",
+                                     "скорее всего раздача мёртвая — предложи хозяину выбрать другую (скилл media-find)."))
+            elif "checking" in t["state"].lower():
+                notes.append(f"раздача {name} перепроверяется — это нормально, трогать не нужно")
+    except Exception as ex:  # noqa: BLE001
+        problems.append((f"qBittorrent не отвечает ({ex})", "Это задача для Claude."))
+
+    # очереди импорта
+    try:
+        stuck = cosmetic = 0
+        by_hash = {t["hash"].lower(): t for t in (qb("torrents/info") or [])}
+        for kind in ("series", "movie"):
+            for h, recs in queue_by_hash(kind).items():
+                if not any(r.get("trackedDownloadState") in STUCK_STATES or
+                           (r.get("status") == "completed" and r.get("trackedDownloadStatus") in ("warning", "error")) for r in recs):
+                    continue
+                vids = video_files(torrent_files(by_hash[h])) if h in by_hash else []
+                if vids and all(st.st_nlink > 1 for _p, st in vids):
+                    cosmetic += 1        # всё уже импортировано вручную, запись в очереди ничего не значит
+                else:
+                    stuck += 1
+        if stuck:
+            notes.append(f"в очередях Sonarr/Radarr {stuck} раздач(и) скачаны, но не разложены в библиотеку — подробности: команда stuck")
+        else:
+            ok.append("очереди импорта: застрявших нет" + (f" ({cosmetic} запись — уже импортировано вручную, это не проблема)" if cosmetic else ""))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ошибки в журналах *arr
+    for app, url in (("sonarr", SONARR_URL), ("radarr", RADARR_URL)):
+        try:
+            page = http("GET", f"{url}/api/v3/log?page=1&pageSize=50&sortKey=time&sortDirection=descending&level=error",
+                        arr_key(app), timeout=20) or {}
+            recent = [r for r in page.get("records", []) if (parse_utc(r.get("time")) or now) > now - dt.timedelta(hours=24)
+                      and not LOG_NOISE.search(f"{r.get('logger')} {r.get('message')}")]
+            if recent:
+                notes.append(f"{app.capitalize()}: {len(recent)} ошибок в журнале за сутки, последняя: {recent[0].get('message', '')[:140]}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    print(f"ПРОВЕРКА МЕДИАСЕРВЕРА  ({local_day(now)} {local_time(now)})\n")
+    for p, todo in problems:
+        print(f"ПРОБЛЕМА   {p}\n           → {todo}")
+    for n in notes:
+        print(f"ЗАМЕЧАНИЕ  {n}")
+    for o in ok:
+        print(f"ОК         {o}")
+    print()
+    if problems:
+        print(f"Итог: проблем — {len(problems)}, замечаний — {len(notes)}. Сам ничего не перезапускай и не чини.")
+    elif notes:
+        print(f"Итог: серьёзных проблем нет, замечаний — {len(notes)}.")
+    else:
+        print("Итог: всё работает.")
+    print("Почему не качается конкретный тайтл: doctor movie:<номер> или doctor series:<номер>")
+    return 0
+
+
+def local_time(d):
+    try:
+        import zoneinfo
+        d = d.astimezone(zoneinfo.ZoneInfo(TZ_NAME))
+    except Exception:  # noqa: BLE001
+        pass
+    return d.strftime("%H:%M")
+
+
+def queue_lines(kind, e):
+    """(строки про очередь, есть ли застрявшее, есть ли качающееся) для тайтла."""
+    idf = "seriesId" if kind == "series" else "movieId"
+    torrents = {t["hash"].lower(): t for t in (qb("torrents/info") or [])}
+    lines, stuck, active = [], False, False
+    for h, recs in queue_by_hash(kind).items():
+        mine = [r for r in recs if r.get(idf) == e["id"]]
+        if not mine:
+            continue
+        t = torrents.get(h)
+        bad = [r for r in mine if r.get("trackedDownloadState") in STUCK_STATES
+               or (r.get("status") == "completed" and r.get("trackedDownloadStatus") in ("warning", "error"))]
+        if bad:
+            stuck = True
+            lines.append(f"{h[:8]} «{mine[0].get('title', '')[:70]}» — скачано, но не разложено: {'; '.join(queue_reasons(bad)[:2])}")
+        elif t:
+            active = True
+            lines.append(f"{h[:8]} «{t['name'][:70]}» — качается: {t.get('progress', 0) * 100:.0f}%, "
+                         f"{t.get('dlspeed', 0) / 2**20:.1f} МБ/с, сидов {t.get('num_seeds', 0)} [{t['state']}]")
+        else:
+            lines.append(f"{h[:8]} «{mine[0].get('title', '')[:70]}» — в очереди, но раздачи в qBittorrent нет")
+    return lines, stuck, active
+
+
+def history_lines(kind, e, limit=5):
+    app, url = arr_app(kind)
+    idf = "movieId" if kind == "movie" else "seriesId"
+    names = {"grabbed": "взята раздача", "downloadFolderImported": "импортировано", "downloadFailed": "закачка не удалась",
+             "movieFileDeleted": "файл удалён", "episodeFileDeleted": "файл удалён", "downloadIgnored": "закачка пропущена",
+             "movieFileRenamed": "файл переименован", "episodeFileRenamed": "файл переименован"}
+    try:
+        hist = http("GET", f"{url}/api/v3/history/{kind}?{idf}={e['id']}", arr_key(app)) or []
+    except Exception:  # noqa: BLE001
+        return [], []
+    hist.sort(key=lambda r: r.get("date") or "", reverse=True)
+    seen, out = set(), []
+    for r in hist:
+        k = (r.get("eventType"), r.get("sourceTitle"))
+        if k in seen:
+            continue
+        seen.add(k)
+        d = parse_utc(r.get("date"))
+        out.append(f"{local_day(d) if d else '?'} — {names.get(r.get('eventType'), r.get('eventType'))}: {(r.get('sourceTitle') or '')[:80]}")
+        if len(out) >= limit:
+            break
+    return out, hist
+
+
+def profile_name(app, url, pid):
+    try:
+        return next((p["name"] for p in http("GET", f"{url}/api/v3/qualityprofile", arr_key(app)) or [] if p["id"] == pid), str(pid))
+    except Exception:  # noqa: BLE001
+        return str(pid)
+
+
+def doctor_title(ref):
+    e = find_entry(ref)
+    kind = e["kind"]
+    app, url = arr_app(kind)
+    key = arr_key(app)
+    name = search_names(e)[0]
+    print(f"{e['ref']}  {name} ({e['year']})")
+    qlines, stuck, active = queue_lines(kind, e)
+    hlines, hist = history_lines(kind, e)
+    verdict = []
+    if kind == "movie":
+        m = http("GET", f"{url}/api/v3/movie/{e['id']}", key) or {}
+        now_text, langs = library_now(e)
+        print(f"   отслеживается: {'да' if m.get('monitored') else 'НЕТ'}; профиль качества: {profile_name(app, url, m.get('qualityProfileId'))}")
+        print(f"   в библиотеке: {now_text}")
+        dates = [f"{lab} {local_day(parse_utc(m[k]))}" for lab, k in (("в кино с", "inCinemas"), ("цифровой релиз", "digitalRelease"),
+                                                                      ("диск", "physicalRelease")) if parse_utc(m.get(k))]
+        print(f"   выход: {', '.join(dates) or 'дат нет'}; Radarr считает доступным к закачке: {'да' if m.get('isAvailable') else 'НЕТ'}")
+        if m.get("hasFile"):
+            if langs and "Russian" not in langs and langs != {"Unknown"}:
+                verdict.append(f"фильм скачан, но без русской дорожки. Поискать русскую версию: search {e['ref']}")
+            else:
+                verdict.append("фильм скачан и лежит в библиотеке. Если его не видно в Jellyfin — это задача для Claude.")
+        elif stuck:
+            verdict.append("фильм скачан, но не разложен в библиотеку → команда stuck, затем import (скилл media-import).")
+        elif active:
+            verdict.append("фильм сейчас качается → следить: команда downloads.")
+        elif not m.get("monitored"):
+            verdict.append(f"Radarr за фильмом не следит и сам его не скачает. Найти раздачу вручную: search {e['ref']}")
+        elif not m.get("isAvailable"):
+            verdict.append("фильм ещё не вышел в цифре, поэтому Radarr его не ищет — это нормально. "
+                           f"Если раздачи уже могли появиться, проверь вручную: search {e['ref']}")
+        elif any(r.get("eventType") == "downloadFailed" for r in hist[:3]):
+            verdict.append(f"последняя закачка не удалась. Выбрать другую раздачу: search {e['ref']}")
+        else:
+            verdict.append("Radarr следит за фильмом, но подходящей раздачи сам не нашёл или не взял. "
+                           f"Что есть на трекерах и за что Radarr их отклоняет: search {e['ref']}")
+    else:
+        s = http("GET", f"{url}/api/v3/series/{e['id']}", key) or {}
+        st = series_state(s, http("GET", f"{url}/api/v3/episode?seriesId={e['id']}", key) or [])
+        prof = profile_name(app, url, s.get("qualityProfileId"))
+        seasons = ", ".join(f"{z['seasonNumber']}{'' if z.get('monitored') else ' (не отсл.)'}" for z in s.get("seasons", []) if z["seasonNumber"] > 0)
+        print(f"   отслеживается: {'да' if s.get('monitored') else 'НЕТ'}; сезоны: {seasons}; профиль качества: {prof}; тип: {s.get('seriesType')}")
+        print(f"   в библиотеке: {library_now(e)[0]}")
+        for l in state_lines(st) or ["всё вышедшее скачано, дат следующих серий нет"]:
+            print(f"   {l}")
+        for sn, xs in sorted(st["backlog"].items()):
+            print(f"   старый сезон {sn} не скачан и не отслеживается ({len(xs)} серий)")
+        if stuck:
+            verdict.append("часть серий скачана, но не разложена в библиотеку → команда stuck, затем import (скилл media-import).")
+        if active:
+            verdict.append("серии сейчас качаются → следить: команда downloads.")
+        if not st["missing"]:
+            if not stuck and not active:
+                verdict.append("всё вышедшее уже в библиотеке — качать нечего." +
+                               (" Новые серии ещё не вышли." if st["next"] or st["announced"] else ""))
+        elif not stuck and not active:
+            sn = min(st["missing"])
+            xs = st["missing"][sn]
+            if not s.get("monitored") or not any(x.get("monitored") for x in xs):
+                verdict.append(f"вышедшие серии сезона {sn} не отслеживаются — Sonarr сам их не скачает. "
+                               f"Проверить трекеры и скачать вручную: news {e['ref']}")
+            elif "RUS-only" in prof:
+                verdict.append(f"профиль «{prof}» берёт только раздачи с русской озвучкой, а она появляется на трекерах позже эфира; "
+                               f"кроме того, русские паки Sonarr часто не распознаёт сам. Проверить трекеры: news {e['ref']}")
+            else:
+                verdict.append("Sonarr следит за сериями, но подходящей раздачи сам не нашёл или не взял. "
+                               f"Что есть на трекерах: news {e['ref']}  (или search {e['ref']} --season {sn})")
+    print("   очередь: " + ("пусто" if not qlines else ""))
+    for l in qlines:
+        print(f"      {l}")
+    print("   последние события: " + ("нет" if not hlines else ""))
+    for l in hlines:
+        print(f"      {l}")
+    print()
+    for v in verdict:
+        print(f"ВЫВОД: {v}")
+    return 0
+
+
+def cmd_doctor(args):
+    return doctor_title(args.ref) if args.ref else doctor_all()
+
+
 def main():
     try:
         import signal
@@ -2491,6 +2843,8 @@ def main():
     p.add_argument("n", type=int, help="номер раздачи из таблицы search")
     p.add_argument("--confirm", metavar="КОД", help="код из плана закачки")
     sub.add_parser("downloads", help="что сейчас качается")
+    p = sub.add_parser("doctor", help="проверка медиасервера; с REF — почему тайтл не качается")
+    p.add_argument("ref", nargs="?", help="movie:<id> или series:<id>; без него — общая проверка")
     p = sub.add_parser("news", help="что нового: вышедшие и не скачанные серии, новые сезоны; с REF — ещё и трекеры")
     p.add_argument("ref", nargs="?", help="series:<id> или movie:<id>; без него — сводка по всем")
     p.add_argument("--season", type=int, metavar="N", help="проверять на трекерах этот сезон")
@@ -2512,6 +2866,8 @@ def main():
             return cmd_downloads(args)
         if args.cmd == "news":
             return cmd_news(args)
+        if args.cmd == "doctor":
+            return cmd_doctor(args)
         return cmd_delete(args)
     except Fail as ex:
         print(f"ОШИБКА: {ex}")
